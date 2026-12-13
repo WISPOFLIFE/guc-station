@@ -21,6 +21,11 @@ impl<'a, Message, Theme, Renderer> EqualRow<'a, Message, Theme, Renderer> {
         let cells = cells.max(children.len()).max(1);
         EqualRow { children, cells, spacing }
     }
+
+    /// The children again, for stacking them when there's no room side by side.
+    pub fn into_children(self) -> Vec<Element<'a, Message, Theme, Renderer>> {
+        self.children
+    }
 }
 
 impl<Message, Theme, Renderer: renderer::Renderer> Widget<Message, Theme, Renderer> for EqualRow<'_, Message, Theme, Renderer> {

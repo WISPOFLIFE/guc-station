@@ -267,9 +267,71 @@ pub struct CourseAttendance {
     pub warning: Option<String>,
 }
 
+/// GUC's absence warning levels. Level 3 is the course being dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AbsenceLevel {
+    Fine,
+    First,
+    Second,
+    Dropped,
+}
+
 impl CourseAttendance {
     pub fn absences(&self) -> usize {
         self.sessions.iter().filter(|s| !s.attended).count()
+    }
+
+    /// Tutorials and labs, the sessions GUC's absence limit is counted in. Lectures aren't.
+    fn counted(&self) -> impl Iterator<Item = &Session> {
+        self.sessions.iter().filter(|s| !s.kind.eq_ignore_ascii_case("lecture"))
+    }
+
+    /// Missed tutorials and labs.
+    pub fn counted_absences(&self) -> usize {
+        self.counted().filter(|s| !s.attended).count()
+    }
+
+    /// Tutorials and labs a week: the most common number recorded in one
+    /// calendar week, so a makeup session or a short week doesn't skew it.
+    /// Ties go to the larger number; 1 until anything is recorded.
+    pub fn weekly_sessions(&self) -> usize {
+        use chrono::Datelike;
+        let mut per_week = std::collections::HashMap::new();
+        for d in self.counted().filter_map(|s| s.date) {
+            let w = d.iso_week();
+            *per_week.entry((w.year(), w.week())).or_insert(0usize) += 1;
+        }
+        let mut how_often = std::collections::HashMap::new();
+        for n in per_week.into_values() {
+            *how_often.entry(n).or_insert(0usize) += 1;
+        }
+        how_often.into_iter().max_by_key(|&(n, times)| (times, n)).map(|(n, _)| n).unwrap_or(1)
+    }
+
+    /// Absences allowed before the course is dropped: three weeks' worth,
+    /// so 3 with one tutorial or lab a week and 6 with two.
+    pub fn allowed_absences(&self) -> usize {
+        3 * self.weekly_sessions()
+    }
+
+    /// Level 1 from a week's worth of absences, Level 2 from two weeks',
+    /// and dropped past three weeks'.
+    pub fn absence_level(&self) -> AbsenceLevel {
+        let (week, missed) = (self.weekly_sessions(), self.counted_absences());
+        if missed > 3 * week {
+            AbsenceLevel::Dropped
+        } else if missed >= 2 * week {
+            AbsenceLevel::Second
+        } else if missed >= week {
+            AbsenceLevel::First
+        } else {
+            AbsenceLevel::Fine
+        }
+    }
+
+    /// More tutorials and labs that can be missed before the course is dropped.
+    pub fn absences_left(&self) -> usize {
+        self.allowed_absences().saturating_sub(self.counted_absences())
     }
 }
 
@@ -604,6 +666,42 @@ fn courses_in_dropdown(p: &Page) -> Option<(String, Vec<(String, String)>)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn absence_levels_follow_weekly_sessions() {
+        use super::{AbsenceLevel::*, CourseAttendance, Session};
+        // `week` sessions in each of 8 weeks from 7 Sep 2026, the first `missed` of them missed.
+        let course = |week: usize, missed: usize, lectures: usize| {
+            let mut sessions = Vec::new();
+            for w in 0..8 {
+                for k in 0..week {
+                    let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 7).unwrap() + chrono::Duration::days(7 * w + 2 * k as i64);
+                    let attended = sessions.len() >= missed;
+                    sessions.push(Session { attended, kind: if k == 1 { "Lab".into() } else { "Tutorial".into() }, date: Some(date), slot: String::new() });
+                }
+            }
+            for _ in 0..lectures {
+                sessions.push(Session { attended: false, kind: "Lecture".into(), date: chrono::NaiveDate::from_ymd_opt(2026, 9, 8), slot: String::new() });
+            }
+            CourseAttendance { course: "X".into(), sessions, warning: None }
+        };
+        let levels = |week| (0..=7).map(|m| course(week, m, 0).absence_level()).collect::<Vec<_>>();
+        // One a week: 1 and 2 warn, 3 is the last allowed, the 4th drops.
+        assert_eq!(levels(1), [Fine, First, Second, Second, Dropped, Dropped, Dropped, Dropped]);
+        // Two a week (a tutorial and a lab): 2 and 4 warn, 6 allowed, the 7th drops.
+        assert_eq!(levels(2), [Fine, Fine, First, First, Second, Second, Second, Dropped]);
+        assert_eq!(course(1, 1, 0).absences_left(), 2);
+        assert_eq!(course(2, 1, 0).absences_left(), 5);
+        assert_eq!(course(2, 0, 0).allowed_absences(), 6);
+        // Missed lectures don't count, and don't change the weekly number.
+        assert_eq!(course(1, 0, 5).absence_level(), Fine);
+        // A makeup session in one week doesn't make it two a week.
+        let mut c = course(1, 0, 0);
+        c.sessions.push(Session { attended: true, kind: "Tutorial".into(), date: chrono::NaiveDate::from_ymd_opt(2026, 9, 9), slot: String::new() });
+        assert_eq!(c.weekly_sessions(), 1);
+        // Nothing recorded yet.
+        assert_eq!(CourseAttendance { course: "X".into(), sessions: vec![], warning: None }.allowed_absences(), 3);
+    }
+
     use super::*;
 
     fn page(html: &str, url: &str) -> Page {

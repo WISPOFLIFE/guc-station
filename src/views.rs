@@ -1,16 +1,20 @@
 //! Every screen. Views only read state and emit `Message`s.
 
+use crate::icons::{self, Icon};
+use crate::motion::{self, button};
 use crate::screens;
-use crate::theme::{self, AppTheme, tokens};
+use crate::skeleton;
+use crate::theme::{self, AppTheme, Mood, tokens};
+use crate::toast::{Kind, Toast, Toasts};
 use crate::tools::{self, CalcMsg, GpaMsg};
 use crate::update;
-use crate::{App, COMPOSE_TO, Draft, UpdateDialog, LoginForm, Load, MAIL_PAGE_SIZE, Message, Notice, Screen, Session, Workspace};
+use crate::{App, COMPOSE_TO, Draft, UpdateDialog, LoginForm, Load, MAIL_PAGE_SIZE, Message, Screen, Session, Workspace};
 use guc::mail::{Compose, Folder};
 use guc::page::{Page, Table};
 use guc::portal::{self, Section};
 use iced::widget::{
-    Column, Row, Space, button, center, image, mouse_area, opaque, stack, checkbox, column, container, horizontal_rule, horizontal_space, pick_list, text_editor,
-    row, scrollable, text, text_input, toggler,
+    Column, Row, Space, center, image, mouse_area, opaque, stack, checkbox, column, container, horizontal_rule, horizontal_space, keyed_column, pick_list, text_editor,
+    row, scrollable, text, text_input, tooltip,
 };
 use iced::{Alignment, Element, Length, Theme};
 use std::sync::LazyLock;
@@ -18,13 +22,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 type El<'a> = Element<'a, Message>;
 
-// Wide enough for the 198px logo to line up with the nav labels.
-pub const SIDEBAR_WIDTH: f32 = 246.0;
-pub const PAGE_PADDING_X: f32 = 32.0;
+/// Wide enough for the 198px logo to line up with the menu.
+pub const SIDEBAR_WIDTH: f32 = 234.0;
+pub const PAGE_PADDING_X: f32 = 28.0;
 pub const SCROLLBAR_ROOM: f32 = 12.0;
 pub const COLUMN_GAP: f32 = 14.0;
 /// Below this content width, side-by-side pages stack.
-const WIDE_PAGE: f32 = 960.0;
+pub(crate) const WIDE_PAGE: f32 = 900.0;
 /// Reading width for mail and notification text.
 const READING_WIDTH: f32 = 780.0;
 
@@ -69,11 +73,48 @@ pub fn root(app: &App) -> El<'_> {
         Session::SignedIn(_) if app.settings.download_dir.is_none() => download_setup(app),
         Session::SignedIn(ws) => shell(app, ws),
     };
-    let page = container(body).width(Length::Fill).height(Length::Fill).style(theme::app_bg);
-    match &app.update {
-        Some(dialog) => stack![page, update_dialog(dialog)].into(),
-        None => page.into(),
+    let stage = match &app.session {
+        Session::SignedOut(form) if form.busy => "signing in",
+        Session::SignedOut(_) => "signed out",
+        Session::SignedIn(_) if app.settings.download_dir.is_none() => "choosing a folder",
+        Session::SignedIn(_) => "signed in",
+    };
+    let page = container(motion::reveal(stage.into(), motion::PAGE, body)).width(Length::Fill).height(Length::Fill).style(theme::app_bg);
+    let toasts: El<'_> = match &app.session {
+        Session::SignedIn(ws) => toasts(&ws.toasts),
+        Session::SignedOut(_) => Space::new(0, 0).into(),
+    };
+    // Always the same stack, so opening the pop-up leaves the page under it as it was.
+    stack![page, toasts].push_maybe(app.update.as_ref().map(update_dialog)).into()
+}
+
+/// Toasts sit in the bottom right corner, the newest lowest.
+fn toasts(toasts: &Toasts) -> El<'_> {
+    let cards = toasts.iter().map(|t| (t.id, motion::toast(t.id, t.life(), t.leaving, Message::CloseToast(t.id), Message::ToastGone(t.id), toast_card(t))));
+    container(keyed_column(cards))
+        .align_right(Length::Fill)
+        .align_bottom(Length::Fill)
+        .padding(iced::Padding { right: 20.0, bottom: 20.0 - motion::TOAST_GAP, ..Default::default() })
+        .into()
+}
+
+fn toast_card(t: &Toast) -> El<'_> {
+    let tile = |icon: Icon, mood: Mood| -> El<'_> { container(icons::on_mood(icon, 20.0, mood)).center(36).style(theme::badge_tile(mood)).into() };
+    let mark = match t.kind {
+        Kind::Busy => container(train(1.0)).center(36).into(),
+        Kind::Done => tile(icons::CHECK, Mood::Good),
+        Kind::Note => tile(icons::BELL, Mood::Accent),
+        Kind::Failed => tile(icons::WARNING, Mood::Danger),
+    };
+    let mut words = column![text(t.title.as_str()).size(14).font(theme::SEMIBOLD).wrapping(text::Wrapping::WordOrGlyph)].spacing(3).width(Length::Fill);
+    if !t.detail.is_empty() {
+        words = words.push(muted(t.detail.as_str()).size(13).wrapping(text::Wrapping::WordOrGlyph));
     }
+    if let Some(folder) = &t.folder {
+        words = words.push(container(link("Show in folder", Message::OpenFolder(folder.clone()))).padding(iced::Padding { top: 4.0, ..Default::default() }));
+    }
+    let close = button(icons::muted(icons::CLOSE, 16.0)).padding(5).style(theme::ghost_button).on_press(Message::CloseToast(t.id));
+    container(row![mark, container(words).center_y(Length::Shrink).padding([1, 0]), close].spacing(12)).padding(iced::Padding { top: 12.0, bottom: 14.0, left: 12.0, right: 10.0 }).width(360).style(theme::toast).into()
 }
 
 // ---------------------------------------------------------------- sign in
@@ -105,7 +146,7 @@ fn login(form: &LoginForm) -> El<'_> {
         text_input("firstname.lastname", &form.login)
             .on_input(Message::LoginChanged)
             .on_submit(Message::SignIn)
-            .padding(11)
+            .padding([11, 14])
             .style(theme::input),
         Space::with_height(4),
         label("Password"),
@@ -113,27 +154,27 @@ fn login(form: &LoginForm) -> El<'_> {
             .on_input(Message::PasswordChanged)
             .on_submit(Message::SignIn)
             .secure(true)
-            .padding(11)
+            .padding([11, 14])
             .style(theme::input),
         Space::with_height(2),
         checkbox("Keep me signed in on this computer", form.remember)
             .on_toggle(Message::RememberToggled)
             .text_size(14)
-            .size(16),
+            .size(18)
+            .style(theme::check),
         Space::with_height(6),
         submit,
     ]
-    .spacing(8)
-    .max_width(380);
+    .spacing(8);
 
     if let Some(e) = &form.error {
-        fields = fields.push(banner(e.clone(), true, None));
+        fields = fields.push(banner(e.clone()));
     }
     fields = fields.push(Space::with_height(10)).push(
         muted("Your password goes straight to GUC's servers. If you choose to stay signed in, it's kept in Windows Credential Manager on this computer and nowhere else.")
             .size(12),
     );
-    center(fields).padding(24).into()
+    center(container(fields).max_width(440).padding(32).style(theme::sign_in)).padding(24).into()
 }
 
 fn download_setup(app: &App) -> El<'_> {
@@ -144,7 +185,7 @@ fn download_setup(app: &App) -> El<'_> {
         Space::with_height(4),
         text("Where should downloads go?").size(22).font(theme::SEMIBOLD),
         muted("Course files and mail attachments are saved in a GUC Station folder, sorted by course. You can change this later in Settings.").size(14),
-        container(text(suggested.display().to_string()).size(14).font(theme::MEDIUM)).padding([10, 12]).width(Length::Fill).style(theme::panel),
+        container(text(suggested.display().to_string()).size(14).font(theme::MEDIUM)).padding([10, 12]).width(Length::Fill).style(theme::initials),
         button(text("Use this folder").font(theme::MEDIUM).width(Length::Fill).center())
             .padding([11, 16])
             .width(Length::Fill)
@@ -157,12 +198,11 @@ fn download_setup(app: &App) -> El<'_> {
             .on_press_maybe((!busy).then_some(Message::ChooseDownloadFolder)),
         muted("If you choose a different location, a GUC Station folder is made inside it.").size(12),
     ]
-    .spacing(12)
-    .max_width(440);
+    .spacing(12);
     if let Some(e) = &app.folder_error {
-        card = card.push(banner(e.clone(), true, None));
+        card = card.push(banner(e.clone()));
     }
-    center(card).padding(24).into()
+    center(container(card).max_width(500).padding(32).style(theme::sign_in)).padding(24).into()
 }
 
 /// The update pop-up over a dimmed page. Clicking outside it closes it.
@@ -194,7 +234,7 @@ fn update_dialog(dialog: &UpdateDialog) -> El<'_> {
                         .max_height(180)
                         .padding([10, 12])
                         .width(Length::Fill)
-                        .style(theme::panel),
+                        .style(theme::initials),
                 );
             }
             c.push(muted(format!("The app downloads the update from GitHub ({}), checks it, then restarts.", file_size(r.asset_size))).size(12))
@@ -222,7 +262,7 @@ fn update_dialog(dialog: &UpdateDialog) -> El<'_> {
     };
     let card = container(content.spacing(14).width(Length::Fill)).padding(24).max_width(460).style(theme::dialog);
     // The card swallows its own clicks so only clicks outside it close it.
-    opaque(mouse_area(center(opaque(card)).style(theme::scrim)).on_press(Message::CloseUpdateDialog))
+    opaque(mouse_area(motion::popup(center(opaque(card)))).on_press(Message::CloseUpdateDialog))
 }
 
 // ---------------------------------------------------------------- shell
@@ -248,23 +288,15 @@ fn shell<'a>(app: &'a App, ws: &'a Workspace) -> El<'a> {
         Screen::Settings => settings(app, ws),
     };
 
-    let mut content = Column::new().width(Length::Fill).height(Length::Fill);
-    if let Some(n) = &ws.notice {
-        let (msg, is_err) = match n {
-            Notice::Info(m) => (m.clone(), false),
-            Notice::Error(m) => (m.clone(), true),
-        };
-        content = content.push(container(banner(msg, is_err, Some(Message::DismissNotice))).padding([12, 32]));
-    }
     // Mail and the PDF viewer manage their own scrolling.
     let body: El<'a> = if ws.screen == Screen::Mail || ws.pdf.is_some() {
-        container(body).padding([24, 32]).height(Length::Fill).into()
+        container(body).padding([22.0, PAGE_PADDING_X]).height(Length::Fill).into()
     } else {
-        scrollable(container(body).padding([28, 32]).width(Length::Fill)).id(crate::content_scroll_id()).height(Length::Fill).into()
+        scrollable(container(body).padding([28.0, PAGE_PADDING_X]).width(Length::Fill)).style(theme::scroll).id(crate::content_scroll_id()).height(Length::Fill).into()
     };
-    content = content.push(body);
-
-    row![sidebar(ws), content].into()
+    let course = ws.cms.course.as_ref().filter(|_| ws.screen == Screen::Cms).map(|(title, _)| title);
+    let place = motion::key((ws.screen, ws.detail.as_ref().map(|d| &d.title), course, ws.pdf.is_some()));
+    row![sidebar(ws), motion::reveal(place, motion::PAGE, body)].into()
 }
 
 /// Packs items into `columns` equal columns, each item going to the shortest so
@@ -295,60 +327,82 @@ fn main_and_side<'a>(ws: &Workspace, main: El<'a>, side: El<'a>) -> El<'a> {
 }
 
 fn sidebar(ws: &Workspace) -> El<'_> {
-    let item = |label: &'static str, screen: Screen| {
-        button(text(label).size(14).font(if ws.screen == screen { theme::MEDIUM } else { theme::REGULAR }))
-            .width(Length::Fill)
-            .padding([7, 12])
-            .style(theme::nav_item(ws.screen == screen))
-            .on_press(Message::Navigate(screen))
+    let item = |icon: Icon, label: &'static str, screen: Screen, count: usize| {
+        let active = ws.screen == screen;
+        let mark = if active { icons::on_accent(icon, 19.0) } else { icons::rail(icon, 19.0) };
+        let mut line = row![mark, text(label).size(14).font(if active { theme::SEMIBOLD } else { theme::MEDIUM }).width(Length::Fill)]
+            .spacing(11)
+            .align_y(Alignment::Center);
+        if count > 0 {
+            line = line.push(badge(count.to_string(), if active { Mood::Quiet } else { Mood::Accent }));
+        }
+        let page = button(line.height(20)).width(Length::Fill).padding([8, 11]).style(theme::rail_item(active)).on_press(Message::Navigate(screen));
+        (page.into(), Some(screen))
     };
     let group = |name: &'static str| {
-        container(muted(name).size(12).font(theme::MEDIUM)).padding(iced::Padding { top: 20.0, bottom: 6.0, left: 12.0, right: 12.0 })
+        let heading = container(text(name).style(theme::rail_muted).size(12).font(theme::MEDIUM)).padding(iced::Padding { top: 14.0, bottom: 4.0, left: 11.0, right: 11.0 });
+        (heading.into(), None)
+    };
+    let section = |icon, label, s| item(icon, label, Screen::Section(s), 0);
+
+    // Only the inbox's first page is known, which is what Home shows too.
+    let unread = match &ws.mail.list {
+        Load::Ready((items, _)) if ws.mail.folder == Folder::Inbox && ws.mail.active_query.is_empty() => items.iter().filter(|m| !m.is_read).count(),
+        _ => 0,
     };
 
-    let first_name = display_name(ws.client.0.username());
+    let entries: Vec<(El<'_>, Option<Screen>)> = vec![
+        item(icons::HOME, "Home", Screen::Home, 0),
+        item(icons::MAIL, "Mail", Screen::Mail, unread),
+        section(icons::BELL, "Notifications", Section::Notifications),
+        group("Courses"),
+        item(icons::FOLDER, "CMS", Screen::Cms, 0),
+        section(icons::GRADES, "Grades", Section::Grades),
+        section(icons::CHECK, "Attendance", Section::Attendance),
+        section(icons::STAR, "Evaluations", Section::CourseEvaluation),
+        group("Semester"),
+        section(icons::CALENDAR, "Class schedule", Section::Schedule),
+        section(icons::EXAM, "Exam schedule", Section::Exams),
+        section(icons::CAP, "Transcript", Section::Transcript),
+        section(icons::CARD, "Payments", Section::Finance),
+        group("Calculators"),
+        item(icons::CALCULATOR, "GPA", Screen::Gpa, 0),
+        item(icons::SLIDERS, "Course grade", Screen::GradeCalc, 0),
+    ];
+    let active = entries.iter().position(|(_, screen)| *screen == Some(ws.screen));
+    let nav = motion::slide(Column::with_children(entries.into_iter().map(|(entry, _)| entry)).spacing(1), active);
 
-    let nav = column![
-        container(pixel_art(image::Handle::from_bytes(include_bytes!("../assets/brand/logo-sidebar@2x.png").as_slice()), 198.0, 32.0)).padding([0, 12]),
-        Space::with_height(14),
-        item("Home", Screen::Home),
-        item("Mail", Screen::Mail),
-        item("CMS", Screen::Cms),
-        group("Academics"),
-        item("Class schedule", Screen::Section(Section::Schedule)),
-        item("Exam schedule", Screen::Section(Section::Exams)),
-        item("Grades", Screen::Section(Section::Grades)),
-        item("Transcript", Screen::Section(Section::Transcript)),
-        item("Attendance", Screen::Section(Section::Attendance)),
-        group("Tools"),
-        item("GPA calculator", Screen::Gpa),
-        item("Grade calculator", Screen::GradeCalc),
-        group("Admin"),
-        item("Payments", Screen::Section(Section::Finance)),
-        item("Evaluations", Screen::Section(Section::CourseEvaluation)),
-        item("Notifications", Screen::Section(Section::Notifications)),
+    let username = ws.client.0.username();
+    let settings_open = ws.screen == Screen::Settings;
+    let gear = if settings_open { icons::on_accent(icons::GEAR, 19.0) } else { icons::icon(icons::GEAR, 19.0) };
+    let footer = row![
+        avatar(username, 36.0),
+        column![text(display_name(username)).size(14).font(theme::SEMIBOLD), text(fit(username, 108.0, 12.0)).style(theme::rail_muted).size(12).wrapping(text::Wrapping::None)]
+            .spacing(1)
+            .width(Length::Fill),
+        tooltip(
+            button(gear).padding(8).style(theme::round_button(settings_open)).on_press(Message::Navigate(Screen::Settings)),
+            container(text("Settings").size(12)).padding([6, 10]).style(theme::dialog),
+            tooltip::Position::Top,
+        ),
     ]
-    .spacing(2);
+    .spacing(10)
+    .align_y(Alignment::Center);
 
-    let footer = column![
-        horizontal_rule(1),
-        Space::with_height(8),
-        container(column![text(first_name).size(14).font(theme::MEDIUM), muted(ws.client.0.username()).size(12)].spacing(2))
-            .padding([0, 12]),
-        Space::with_height(6),
-        item("Settings", Screen::Settings),
-    ]
-    .spacing(2);
-
-    container(column![scrollable(nav).height(Length::Fill), footer])
-        .width(SIDEBAR_WIDTH)
-        .height(Length::Fill)
-        .padding([20, 12])
-        .style(theme::sidebar)
-        .into()
+    let logo = pixel_art(image::Handle::from_bytes(include_bytes!("../assets/brand/logo-sidebar@2x.png").as_slice()), 198.0, 32.0);
+    let card = column![
+        container(logo).padding(iced::Padding { top: 4.0, bottom: 18.0, left: 6.0, right: 0.0 }),
+        scrollable(nav).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4).margin(0))).style(theme::scroll).height(Length::Fill),
+        container(footer).padding(iced::Padding { top: 10.0, bottom: 2.0, left: 6.0, right: 4.0 }),
+    ];
+    container(card).width(SIDEBAR_WIDTH).height(Length::Fill).padding(iced::Padding { top: 22.0, bottom: 16.0, left: 12.0, right: 12.0 }).style(theme::sidebar).into()
 }
 
 // ---------------------------------------------------------------- home
+
+/// Height of a notification or message row, with the gap under it. Home
+/// stretches its rows a little so the cards end where the window does.
+const LIST_ROW: f32 = 62.0;
 
 fn home(ws: &Workspace) -> El<'_> {
     let now = chrono::Local::now();
@@ -360,54 +414,58 @@ fn home(ws: &Workspace) -> El<'_> {
     let header = page_header(
         format!("{greeting}, {}", display_name(ws.client.0.username())),
         Some(now.format("%A, %-d %B").to_string()),
-        vec![secondary("Refresh", Message::Refresh)],
+        vec![refresh()],
     );
 
-    // Fill the window: list lengths follow its height when the page has two columns.
     let wide = ws.content_width() >= WIDE_PAGE;
-    let page_height = ws.size.height - 56.0 - 62.0 - 20.0;
-    let today_height = 92.0 + screens::today_count(ws) as f32 * 55.0;
-    let exam = screens::next_exam(ws);
-    let exam_height = if exam.is_some() { screens::next_exam_height(ws) + COLUMN_GAP } else { 0.0 };
-    let notification_rows =
-        if wide { ((page_height - exam_height - today_height - 16.0 - 100.0) / 59.0) as usize } else { 6 }.clamp(3, 30);
-    let mail_rows = if wide { ((page_height - 100.0) / 66.0) as usize } else { 6 }.clamp(4, 40);
+    // The day across the top, with the next exam beside it when there is one.
+    let day = screens::day_strip(ws);
+    let top: El<'_> = match screens::next_exam(ws) {
+        Some(exam) if wide => row![day, container(exam).width(screens::NEXT_EXAM_WIDTH)].spacing(COLUMN_GAP).into(),
+        Some(exam) => column![exam, day].spacing(COLUMN_GAP).into(),
+        None => day,
+    };
 
-    let notifications = panel(column![
-        row![subheading("Notifications"), horizontal_space(), link("See all", Message::Navigate(Screen::Section(Section::Notifications)))]
-            .align_y(Alignment::Center),
-        loaded(ws.page(Section::Notifications), "Loading notifications…", Message::Refresh, |p| {
-            notification_list(p, notification_rows)
-        }),
+    // Both lists end where the window does, when they sit side by side.
+    let room = ws.size.height - 56.0 - 62.0 - 20.0 - screens::DAY_STRIP - COLUMN_GAP - 100.0;
+    let rows = if wide { (room / LIST_ROW) as usize } else { 5 }.clamp(3, 30);
+    let row_height = if wide { (room / rows as f32).clamp(LIST_ROW, LIST_ROW + 10.0) } else { LIST_ROW };
+    let column_width = if wide { (ws.content_width() - COLUMN_GAP) / 2.0 } else { ws.content_width() } - 40.0;
+
+    let notifications: El<'_> = column![
+        row![subheading("Notifications"), horizontal_space(), see_all(Message::Navigate(Screen::Section(Section::Notifications)))].align_y(Alignment::Center),
+        loaded(ws.page(Section::Notifications), motion::CARD, || skeleton::list(rows, row_height), Message::Refresh, |p| notification_list(p, rows, Some((column_width, row_height)))),
     ]
-    .spacing(14));
+    .spacing(12)
+    .into();
 
-    let inbox = panel(column![
-        row![subheading("Latest mail"), horizontal_space(), link("Open mail", Message::Navigate(Screen::Mail))]
-            .align_y(Alignment::Center),
-        loaded(&ws.mail.list, "Checking your inbox…", Message::Refresh, |(items, _)| {
+    let unread = ws.mail.list.ready().map_or(0, |(items, _)| items.iter().filter(|m| !m.is_read).count());
+    let mut inbox_head = row![subheading("Latest mail")].spacing(10).align_y(Alignment::Center);
+    if unread > 0 {
+        inbox_head = inbox_head.push(badge(format!("{unread} unread"), Mood::Accent));
+    }
+    let inbox: El<'_> = column![
+        inbox_head.push(horizontal_space()).push(see_all(Message::Navigate(Screen::Mail))),
+        loaded(&ws.mail.list, motion::CARD, || skeleton::list(rows, row_height), Message::Refresh, |(items, _)| {
             if items.is_empty() {
-                return muted("Your inbox is empty.").into();
+                return muted("Your inbox is empty.").size(14).into();
             }
-            let unread = items.iter().filter(|m| !m.is_read).count();
-            let mut col = Column::new().spacing(2);
-            if unread > 0 {
-                col = col.push(muted(format!("{unread} unread in the latest {}", items.len())).size(13));
-                col = col.push(Space::with_height(6));
-            }
-            for m in items.iter().take(mail_rows) {
-                col = col.push(mail_row(m, false, true));
-            }
-            col.into()
+            Column::with_children(items.iter().take(rows).map(|m| mail_row(m, false, true, column_width, row_height))).spacing(2).into()
         }),
     ]
-    .spacing(14));
+    .spacing(12)
+    .into();
 
-    let main = Column::new().push_maybe(exam).push(screens::today(ws)).push(notifications).spacing(COLUMN_GAP);
+    let cards = [notifications, inbox].map(|c| panel(c)).into_iter().collect();
+    let lists = crate::equal_row::EqualRow::new(cards, 2, COLUMN_GAP);
     let body: El<'_> = if wide {
-        row![main.width(Length::FillPortion(3)), container(inbox).width(Length::FillPortion(2))].spacing(COLUMN_GAP).into()
+        column![top, lists].spacing(COLUMN_GAP).into()
     } else {
-        main.push(inbox).into()
+        let mut cards = Column::new().push(top).spacing(COLUMN_GAP);
+        for card in lists.into_children() {
+            cards = cards.push(card);
+        }
+        cards.into()
     };
     column![header, body].spacing(20).into()
 }
@@ -419,16 +477,17 @@ fn section(ws: &Workspace, s: Section) -> El<'_> {
     let url = ws.sections[&s].to_string();
     let mut actions = Vec::new();
     if ws.history.get(&s).is_some_and(|h| !h.is_empty()) {
-        actions.push(ghost("Back", Message::Back(s)));
+        actions.push(icon_button(icons::BACK, "Back", Message::Back(s)));
     }
-    actions.push(secondary("Refresh", Message::Refresh));
-    actions.push(secondary("Open on portal", Message::OpenInBrowser(url)));
+    actions.push(refresh());
+    actions.push(icon_button(icons::EXTERNAL, "Open on portal", Message::OpenInBrowser(url)));
     if load.ready().is_some() {
         actions.push(ghost("Save page", Message::SavePageHtml(s)));
     }
     let header = page_header(s.title().to_string(), None, actions);
 
-    let body = loaded(load, "Loading from the portal…", Message::Refresh, move |p| section_body(s, p));
+    let placeholder = || if s == Section::Notifications { panel(skeleton::list(10, LIST_ROW)) } else { skeleton::page() };
+    let body = loaded(load, motion::PAGE, placeholder, Message::Refresh, move |p| section_body(s, p));
     column![header, body].spacing(20).into()
 }
 
@@ -511,7 +570,7 @@ fn section_body(s: Section, p: &Page) -> El<'_> {
             Column::with_children(notes).spacing(6)
         }));
     } else if s == Section::Notifications {
-        col = col.push(panel(notification_list(p, usize::MAX)));
+        col = col.push(panel(notification_list(p, usize::MAX, None)));
     } else {
         for t in tables {
             col = col.push(panel(data_table(t, usize::MAX, Some(s))));
@@ -566,7 +625,7 @@ fn data_table(t: &Table, limit: usize, section: Option<Section>) -> El<'_> {
                     }
                     let target = t.targets.get(i).and_then(|r| r.get(c)).cloned().flatten();
                     match (target, section) {
-                        (Some(target), Some(s)) if !header => button(label.style(|th: &Theme| text::Style { color: Some(tokens(th).accent) }))
+                        (Some(target), Some(s)) if !header => button(label.style(|th: &Theme| text::Style { color: Some(tokens(th).link) }))
                             .padding(0)
                             .style(theme::link_button)
                             .width(w)
@@ -598,7 +657,8 @@ fn data_table(t: &Table, limit: usize, section: Option<Section>) -> El<'_> {
 }
 
 /// The portal's notifications grid, drawn as a readable list.
-fn notification_list(p: &Page, limit: usize) -> El<'_> {
+/// Given a `line` width and height, every row is cut to one line of each and that tall.
+fn notification_list(p: &Page, limit: usize, line: Option<(f32, f32)>) -> El<'_> {
     let Some(t) = p.tables.iter().find(|t| t.rows.first().is_some_and(|h| h.iter().any(|c| c.eq_ignore_ascii_case("title")))) else {
         return match p.tables.iter().max_by_key(|t| t.rows.len()) {
             Some(t) => data_table(t, limit, Some(Section::Notifications)),
@@ -610,40 +670,43 @@ fn notification_list(p: &Page, limit: usize) -> El<'_> {
     let (title, date, staff, importance) = (find("title"), find("date"), find("staff"), find("importance"));
     let get = |r: &'_ Vec<String>, c: Option<usize>| c.and_then(|c| r.get(c)).map(String::as_str).unwrap_or("").to_string();
 
-    let mut col = Column::new().spacing(0);
+    let mut col = Column::new().spacing(2);
     let items: Vec<usize> = (1..t.rows.len()).filter(|&i| !get(&t.rows[i], title).is_empty()).collect();
     if items.is_empty() {
-        return muted("No notifications right now.").into();
+        return muted("No notifications right now.").size(14).into();
     }
-    for (n, &i) in items.iter().take(limit).enumerate() {
+    for &i in items.iter().take(limit) {
         let r = &t.rows[i];
         let (headline, course) = split_notification_title(&get(r, title));
-        let mut meta = vec![get(r, staff), short_date(&get(r, date))];
-        if let Some(c) = course {
-            meta.insert(0, c);
-        }
-        let meta = meta.into_iter().filter(|m| !m.is_empty()).collect::<Vec<_>>().join("  ·  ");
+        let (code, kind) = match course.as_deref().map(|c| c.split_once(" · ").unwrap_or((c, ""))) {
+            Some((code, kind)) => (code.to_string(), kind.to_string()),
+            None => Default::default(),
+        };
         let high = get(r, importance).eq_ignore_ascii_case("high");
+        let meta = [kind, get(r, staff)].into_iter().filter(|m| !m.is_empty()).collect::<Vec<_>>().join("  ·  ");
+        let (headline, meta) = match line {
+            Some((w, _)) => (fit(&headline, w - 170.0 - if high { 60.0 } else { 0.0 }, 14.0), fit(&meta, w - 100.0, 12.0)),
+            None => (headline, meta),
+        };
 
-        let mut top = row![text(headline).size(14).font(theme::MEDIUM).width(Length::Fill)].spacing(12);
+        let mut top = row![written(headline).size(14).font(theme::MEDIUM).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
         if high {
-            top = top.push(accent_text("High priority").size(12).font(theme::MEDIUM));
+            top = top.push(badge("Important", Mood::Danger));
         }
-        let body = column![top, muted(meta).size(12)].spacing(4);
+        top = top.push(muted(short_date(&get(r, date))).size(12));
+        let body = row![course_tile(&code), column![top, muted(meta).size(12)].spacing(3)].spacing(12).align_y(Alignment::Center);
         let target = t.targets.get(i).and_then(|row| row.iter().flatten().next().cloned());
-        if n > 0 {
-            col = col.push(horizontal_rule(1).style(theme::hairline));
+        let item = match line {
+            Some((_, height)) => button(container(body).center_y(height - 18.0)).clip(true),
+            None => button(body),
         }
-        col = col.push(
-            button(body)
-                .padding([10, 12])
-                .width(Length::Fill)
-                .style(theme::list_row(false))
-                .on_press_maybe(target.map(|t| Message::Follow(Section::Notifications, t))),
-        );
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(theme::list_row(false));
+        col = col.push(item.on_press_maybe(target.map(|t| Message::Follow(Section::Notifications, t))));
     }
     if items.len() > limit {
-        col = col.push(container(muted(format!("{} more", items.len() - limit)).size(12)).padding([8, 12]));
+        col = col.push(container(muted(format!("{} more", items.len() - limit)).size(12)).padding([6, 12]));
     }
     col.into()
 }
@@ -702,15 +765,22 @@ pub(crate) fn short_date(s: &str) -> String {
 /// One opened notification (or any portal popup).
 fn detail(d: &crate::Detail, s: Section) -> El<'_> {
     let (headline, course) = split_notification_title(&d.title);
-    let meta = [course.unwrap_or_default(), d.by.clone(), short_date(&d.date)]
+    let course = course.unwrap_or_default();
+    let (code, kind) = course.split_once(" · ").unwrap_or((course.as_str(), ""));
+    let code = code.to_string();
+    let meta = [kind.to_string(), d.by.clone(), short_date(&d.date)]
         .into_iter()
         .filter(|m| !m.is_empty())
         .collect::<Vec<_>>()
         .join("  ·  ");
     let back = if s == Section::Notifications { "All notifications" } else { "Back" };
     let reading = column![
-        row![button(text(back).size(14)).padding([6, 10]).style(theme::ghost_button).on_press(Message::CloseDetail)],
-        column![text(headline).size(24).font(theme::SEMIBOLD), muted(meta).size(13)].spacing(6),
+        row![icon_button(icons::BACK, back, Message::CloseDetail)],
+        panel(
+            row![course_tile(&code), column![written(headline).size(22).font(theme::SEMIBOLD), muted(meta).size(13)].spacing(5).width(Length::Fill)]
+                .spacing(16)
+                .align_y(Alignment::Center),
+        ),
         panel(
             text_editor(&d.body)
                 .on_action(Message::DetailBody)
@@ -731,20 +801,22 @@ fn detail(d: &crate::Detail, s: Section) -> El<'_> {
 
 fn mail(ws: &Workspace) -> El<'_> {
     let m = &ws.mail;
+    let list_width = (ws.content_width() * 0.34).clamp(300.0, 480.0);
+    // With little room, the reader puts its buttons under what they belong to.
+    let narrow_reader = ws.content_width() - list_width - 16.0 < 620.0;
     let tab = |label: &'static str, f: Folder| {
         button(text(label).size(13).font(theme::MEDIUM))
-            .padding([6, 12])
+            .padding([7, 14])
             .style(theme::nav_item(m.folder == f))
             .on_press(Message::MailFolder(f))
     };
     let header = row![
-        text("Mail").size(26).font(theme::SEMIBOLD),
+        text("Mail").size(28).font(theme::SEMIBOLD),
         Space::with_width(16),
-        tab("Inbox", Folder::Inbox),
-        tab("Sent", Folder::Sent),
+        motion::slide(row![tab("Inbox", Folder::Inbox), tab("Sent", Folder::Sent)].spacing(8), Some(usize::from(m.folder != Folder::Inbox))),
         horizontal_space(),
-        secondary("Refresh", Message::Refresh),
-        secondary("Open Outlook on the web", Message::OpenInBrowser(portal::MAIL_WEB.into())),
+        refresh(),
+        icon_button(icons::EXTERNAL, if narrow_reader { "Outlook" } else { "Outlook on the web" }, Message::OpenInBrowser(portal::MAIL_WEB.into())),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -752,14 +824,19 @@ fn mail(ws: &Workspace) -> El<'_> {
         header
     } else {
         let (label, msg) = if m.draft.is_some() { ("Continue draft", Message::ComposeResume) } else { ("New message", Message::ComposeStart(Compose::New)) };
-        header.push(button(text(label).size(14).font(theme::MEDIUM)).padding([8, 14]).style(theme::primary_button).on_press(msg))
+        header.push(
+            button(row![icons::on_accent(icons::PENCIL, 16.0), text(label).size(14).font(theme::SEMIBOLD)].spacing(8).align_y(Alignment::Center))
+                .padding([8, 16])
+                .style(theme::primary_button)
+                .on_press(msg),
+        )
     };
 
     let mut search = row![
         text_input("Search mail", &m.query)
             .on_input(Message::MailQuery)
             .on_submit(Message::MailSearch)
-            .padding(9)
+            .padding([9, 13])
             .size(14)
             .style(theme::input)
             .width(Length::Fill),
@@ -770,7 +847,9 @@ fn mail(ws: &Workspace) -> El<'_> {
         search = search.push(ghost("Clear", Message::MailClearSearch));
     }
 
-    let list = loaded(&m.list, "Loading messages…", Message::Refresh, |(items, total)| {
+    // As many rows as the window has room for, under the header and search.
+    let room = ((ws.size.height - 200.0) / (LIST_ROW + 2.0)).max(3.0) as usize;
+    let list = loaded(&m.list, motion::CARD, || skeleton::list(room, LIST_ROW), Message::Refresh, |(items, total)| {
         let mut col = Column::new().spacing(2);
         if items.is_empty() {
             col = col.push(
@@ -783,7 +862,7 @@ fn mail(ws: &Workspace) -> El<'_> {
             );
         }
         for item in items {
-            col = col.push(mail_row(item, m.open_id.as_deref() == Some(item.id.as_str()), false));
+            col = col.push(mail_row(item, m.open_id.as_deref() == Some(item.id.as_str()), false, list_width - 34.0, LIST_ROW));
         }
         let shown_to = (m.offset + items.len() as u32).min(*total);
         let pager = row![
@@ -802,17 +881,14 @@ fn mail(ws: &Workspace) -> El<'_> {
         .padding([6, 8]);
         // The right padding keeps the dates clear of the scrollbar.
         let col = col.padding(iced::Padding { right: 14.0, ..Default::default() });
-        column![scrollable(col).height(Length::Fill), horizontal_rule(1), pager].into()
+        column![scrollable(col).style(theme::scroll).height(Length::Fill), horizontal_rule(1).style(theme::hairline), pager].into()
     });
 
-    let list_width = (ws.content_width() * 0.32).clamp(340.0, 480.0);
-    // Beside the sender when there's room, under it when the pane is narrow.
-    let narrow_reader = ws.content_width() - list_width - 16.0 < 620.0;
     let reader: El<'_> = match &m.open {
         _ if m.composing && m.draft.is_some() => compose(m.draft.as_ref().unwrap()),
-        Load::Idle => center(muted("Choose a message to read it here.")).into(),
-        Load::Loading => center(loader("Opening message…")).into(),
-        Load::Failed(e) => container(banner(e.clone(), true, None)).padding(20).into(),
+        Load::Idle => center(column![icons::muted(icons::MAIL, 40.0), muted("Choose a message to read it here.").size(14)].spacing(12).align_x(Alignment::Center)).into(),
+        Load::Loading => container(container(skeleton::message()).max_width(READING_WIDTH)).center_x(Length::Fill).into(),
+        Load::Failed(e) => container(banner(e.clone())).padding(20).into(),
         Load::Ready(msg) => {
             let images = m.images.ready().map(Vec::as_slice).unwrap_or(&[]);
             // The right padding keeps content clear of the scrollbar.
@@ -821,9 +897,12 @@ fn mail(ws: &Workspace) -> El<'_> {
             if !files.is_empty() {
                 let mut list = Column::new().spacing(2);
                 for a in files {
-                    let mut line = row![text(a.name.as_str()).size(14).width(Length::Fill), muted(file_size(a.size)).size(12)]
-                        .spacing(12)
-                        .align_y(Alignment::Center);
+                    let name = row![icons::muted(icons::CLIP, 17.0), written(a.name.as_str()).size(14).width(Length::Fill)].spacing(12).align_y(Alignment::Center);
+                    let mut line = Row::new().spacing(12).align_y(Alignment::Center);
+                    line = line.push(muted(file_size(a.size)).size(12));
+                    if narrow_reader {
+                        line = line.push(horizontal_space());
+                    }
                     if crate::tools::is_pdf_name(&a.name) || a.content_type.eq_ignore_ascii_case("application/pdf") {
                         line = line.push(
                             button(text("View").size(13).font(theme::MEDIUM))
@@ -833,6 +912,7 @@ fn mail(ws: &Workspace) -> El<'_> {
                         );
                     }
                     line = line.push(accent_text("Download").size(13).font(theme::MEDIUM));
+                    let line: El<'_> = if narrow_reader { column![name, line].spacing(6).into() } else { row![name, line].spacing(12).align_y(Alignment::Center).into() };
                     list = list.push(
                         button(line)
                         .padding([7, 8])
@@ -884,11 +964,11 @@ fn mail(ws: &Workspace) -> El<'_> {
                 );
             }
             let reader = column![
-                text(msg.subject.as_str()).size(21).font(theme::SEMIBOLD),
+                written(msg.subject.as_str()).size(21).font(theme::SEMIBOLD),
                 {
                     let meta = {
                         let mut meta = column![
-                            text(msg.from.as_str()).size(14).font(theme::MEDIUM),
+                            written(msg.from.as_str()).size(14).font(theme::MEDIUM),
                             muted(if msg.to.is_empty() { "To undisclosed recipients".to_string() } else { format!("To {}", msg.to) }).size(13),
                         ]
                         .spacing(3)
@@ -904,11 +984,12 @@ fn mail(ws: &Workspace) -> El<'_> {
                         secondary("Forward", Message::ComposeStart(Compose::Forward)),
                     ]
                     .spacing(6);
+                    let meta = row![avatar(&msg.from, 44.0), meta].spacing(14);
                     let top: El<'_> = if narrow_reader { column![meta, actions].spacing(12).into() } else { row![meta, actions].spacing(12).into() };
                     top
                 },
                 horizontal_rule(1).style(theme::hairline),
-                scrollable(content).height(Length::Fill),
+                scrollable(content).style(theme::scroll).height(Length::Fill),
             ]
             .spacing(16)
             .padding(24)
@@ -918,10 +999,14 @@ fn mail(ws: &Workspace) -> El<'_> {
         }
     };
 
+    let composing = m.composing && m.draft.is_some();
+    let shown = motion::key((composing, &m.open_id, matches!(m.open, Load::Ready(_)), matches!(m.open, Load::Failed(_))));
+    let reader = motion::reveal(shown, motion::CARD, reader);
+
     // Writing in a narrow window gets the whole width; the list comes back after.
     let mut panes = Row::new().spacing(16).height(Length::Fill);
     if !(m.composing && m.draft.is_some() && narrow_reader) {
-        panes = panes.push(container(column![search, list].spacing(6)).width(list_width).height(Length::Fill).padding(6).style(theme::panel));
+        panes = panes.push(container(column![search, list].spacing(6)).width(list_width).height(Length::Fill).padding(10).style(theme::panel));
     }
     panes = panes.push(container(reader).width(Length::Fill).height(Length::Fill).style(theme::panel));
     column![header, panes]
@@ -932,7 +1017,7 @@ fn mail(ws: &Workspace) -> El<'_> {
 fn compose(d: &Draft) -> El<'_> {
     let editable = !d.sending;
     let field = |placeholder: &'static str, value: &str, on_input: fn(String) -> Message| -> iced::widget::TextInput<'static, Message> {
-        text_input(placeholder, value).on_input_maybe(editable.then_some(on_input)).padding(9).size(14).style(theme::input).width(Length::Fill)
+        text_input(placeholder, value).on_input_maybe(editable.then_some(on_input)).padding([9, 13]).size(14).style(theme::input).width(Length::Fill)
     };
     let line = |name: &'static str, input: El<'static>| -> El<'static> {
         row![text(name).size(13).font(theme::MEDIUM).width(58), input].spacing(8).align_y(Alignment::Center).into()
@@ -960,7 +1045,7 @@ fn compose(d: &Draft) -> El<'_> {
 
     let mut content = column![heading].spacing(14);
     if let Some(e) = &d.error {
-        content = content.push(banner(e.clone(), true, None));
+        content = content.push(banner(e.clone()));
     }
     content = content.push(fields).push(
         text_editor(&d.body)
@@ -1023,7 +1108,8 @@ fn pdf_viewer<'a>(ws: &'a Workspace, v: &'a crate::PdfView) -> El<'a> {
         button(text(label).size(15).font(theme::MEDIUM).center()).width(34).padding([5, 0]).style(theme::ghost_button).on_press_maybe(ready.then_some(Message::PdfZoom(step)))
     };
     let header = row![
-        ghost("Back", Message::ClosePdf),
+        icon_button(icons::BACK, "Back", Message::ClosePdf),
+        Space::with_width(8),
         column![text(v.source.title()).size(18).font(theme::SEMIBOLD).wrapping(text::Wrapping::None), muted(pages_note).size(12)]
             .spacing(2)
             .width(Length::Fill),
@@ -1048,7 +1134,7 @@ fn pdf_viewer<'a>(ws: &'a Workspace, v: &'a crate::PdfView) -> El<'a> {
                 crate::PdfSource::Cms { url, title, .. } => Message::OpenLink(url.clone(), title.clone()),
                 crate::PdfSource::Mail(a) => Message::SaveAttachment(a.clone()),
             };
-            center(column![banner(e.clone(), true, None), row![secondary("Download it instead", download_instead)]].spacing(12).max_width(520)).into()
+            center(column![banner(e.clone()), row![secondary("Download it instead", download_instead)]].spacing(12).max_width(520)).into()
         }
         Load::Ready(_) => {
             let shown = v.visible(width);
@@ -1101,17 +1187,26 @@ fn mail_image(shown: &crate::ShownImage) -> El<'_> {
     container(image(shown.handle.clone()).width(Length::Fill)).max_width(shown.width as f32).into()
 }
 
-fn mail_row(m: &guc::mail::Summary, selected: bool, compact: bool) -> El<'_> {
-    let weight = if m.is_read { theme::REGULAR } else { theme::SEMIBOLD };
-    let mut top = row![text(m.from.as_str()).size(14).font(weight).width(Length::Fill)].spacing(8);
+/// One message in a list. `width` is the room the row has, for cutting long lines.
+fn mail_row(m: &guc::mail::Summary, selected: bool, compact: bool, width: f32, height: f32) -> El<'_> {
+    let weight = if m.is_read { theme::MEDIUM } else { theme::SEMIBOLD };
+    let mut top = row![written(fit(&m.from, width - 150.0, 14.0)).size(14).font(weight).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
     if m.has_attachments {
-        top = top.push(muted("Attachment").size(11));
+        top = top.push(icons::muted(icons::CLIP, 14.0));
     }
-    top = top.push(muted(format_date(&m.received, false)).size(12));
-    let subject = if m.subject.is_empty() { "(no subject)" } else { m.subject.as_str() };
-    let body = column![top, text(subject).size(13).font(if m.is_read { theme::REGULAR } else { theme::MEDIUM })].spacing(2);
+    let date = format_date(&m.received, false);
+    top = top.push(if m.is_read { muted(date).size(12) } else { accent_text(date).size(12) });
+    let subject = fit(if m.subject.is_empty() { "(no subject)" } else { m.subject.as_str() }, width - 96.0, 13.0);
+    let subject = written(subject).size(13).wrapping(text::Wrapping::None);
+    let mut under = row![container(if m.is_read { subject.style(|t: &Theme| text::Style { color: Some(tokens(t).muted) }) } else { subject }).width(Length::Fill).center_y(20).clip(true)]
+        .spacing(10)
+        .align_y(Alignment::Center);
+    if !m.is_read {
+        under = under.push(container(Space::new(8, 8)).style(theme::mark(Mood::Accent)));
+    }
+    let line = row![avatar(&m.from, 38.0), column![top, under].spacing(1)].spacing(12).align_y(Alignment::Center);
     let msg = if compact { Message::Navigate(Screen::Mail) } else { Message::MailOpen(m.id.clone()) };
-    button(body).padding([8, 10]).width(Length::Fill).style(theme::list_row(selected)).on_press(msg).into()
+    button(container(line).center_y(height - 18.0)).padding([8, 10]).width(Length::Fill).clip(true).style(theme::list_row(selected)).on_press(msg).into()
 }
 
 fn format_date(iso: &str, long: bool) -> String {
@@ -1133,7 +1228,7 @@ fn gpa(ws: &Workspace) -> El<'_> {
     let transcript_ready = ws.transcript_year.as_ref().and_then(|y| ws.transcripts.get(y)).is_some_and(|t| !t.seasons.is_empty());
     let header = page_header(
         "GPA calculator".into(),
-        Some("GUC grades run from 0.7 (best) to 5.0 (fail). Lower is better.".into()),
+        Some("GUC grades run from 0.7 (best) to 6.0. Lower is better, and 5.0 or above is a fail.".into()),
         vec![button(text("Fill from transcript").size(14))
             .padding([8, 14])
             .style(theme::secondary_button)
@@ -1150,7 +1245,7 @@ fn gpa(ws: &Workspace) -> El<'_> {
     .spacing(10);
     let mut rows = Column::new().spacing(8).push(head);
     for (i, r) in ws.gpa.rows.iter().enumerate() {
-        let letter = portal::number(&r.grade).filter(|g| (0.7..=5.0).contains(g)).map(portal::letter).unwrap_or("");
+        let letter = portal::number(&r.grade).filter(|g| portal::GRADES.contains(g)).map(portal::letter).unwrap_or("");
         rows = rows.push(
             row![
                 field("e.g. Databases I", &r.name, move |v| Message::Gpa(GpaMsg::Name(i, v))).width(Length::Fill),
@@ -1174,7 +1269,7 @@ fn gpa(ws: &Workspace) -> El<'_> {
             muted(format!("Across {hours} credit hours")).size(13),
         ]
         .spacing(4),
-        None => column![muted("Enter credit hours and a grade between 0.7 and 5.0 to see your GPA.").size(14)],
+        None => column![muted("Enter credit hours and a grade between 0.7 and 6.0 to see your GPA.").size(14)],
     };
 
     column![header, main_and_side(ws, panel(rows), panel(result))].spacing(20).into()
@@ -1216,7 +1311,7 @@ fn grade_calc(ws: &Workspace) -> El<'_> {
             let names: Vec<String> = courses.iter().map(|c| c.course.clone()).collect();
             row![
                 muted("Fill in from your grades").size(13),
-                pick_list(names, None::<String>, |c| Message::Calc(CalcMsg::Fill(c))).placeholder("Choose a course").text_size(14).width(Length::Fill),
+                pick_list(names, None::<String>, |c| Message::Calc(CalcMsg::Fill(c))).placeholder("Choose a course").padding([8, 12]).text_size(14).width(Length::Fill).style(theme::select),
             ]
             .spacing(12)
             .align_y(Alignment::Center)
@@ -1230,7 +1325,7 @@ fn grade_calc(ws: &Workspace) -> El<'_> {
     let s = ws.calc.summary();
     let mut summary = column![].spacing(10);
     if (s.total_weight - 100.0).abs() > 0.01 {
-        summary = summary.push(banner(format!("Weights add up to {:.0}%, not 100%.", s.total_weight), true, None));
+        summary = summary.push(banner(format!("Weights add up to {:.0}%, not 100%.", s.total_weight)));
     }
     let pair = |a: El<'static>, b: El<'static>| {
         row![container(a).width(Length::FillPortion(1)), container(b).width(Length::FillPortion(1))].spacing(16)
@@ -1279,14 +1374,16 @@ fn grade_calc(ws: &Workspace) -> El<'_> {
 // ---------------------------------------------------------------- settings
 
 fn settings<'a>(app: &'a App, ws: &'a Workspace) -> El<'a> {
+    let per_line = if ws.content_width() >= 1180.0 { AppTheme::ALL.len() } else { 5 };
     let mut picker = Column::new().spacing(8);
     let mut cards = AppTheme::ALL.into_iter().map(|choice| theme_choice(choice, app.settings.theme == choice));
     loop {
-        let line: Vec<El<'a>> = cards.by_ref().take(if ws.content_width() >= 1120.0 { 8 } else { 4 }).collect();
+        let line: Vec<El<'a>> = cards.by_ref().take(per_line).collect();
         if line.is_empty() {
             break;
         }
-        picker = picker.push(Row::with_children(line).spacing(8));
+        let missing = per_line - line.len();
+        picker = picker.push(Row::with_children(line).extend((0..missing).map(|_| Space::with_width(Length::FillPortion(1)).into())).spacing(8));
     }
 
     let account = column![
@@ -1309,19 +1406,13 @@ fn settings<'a>(app: &'a App, ws: &'a Workspace) -> El<'a> {
             .spacing(8),
         ].spacing(10);
     if let Some(e) = &app.folder_error {
-        downloads = downloads.push(banner(e.clone(), true, None));
+        downloads = downloads.push(banner(e.clone()));
     }
     let background = column![
             subheading("In the background"),
             muted("Closing the window keeps GUC Station running in the notification area by the clock. Right-click its icon there to quit.").size(13),
-            toggler(app.settings.start_on_boot)
-                .label("Start with Windows")
-                .text_size(14)
-                .on_toggle(Message::StartOnBootToggled),
-            toggler(app.settings.notifications)
-                .label("Notify me about new mail and portal notifications")
-                .text_size(14)
-                .on_toggle(Message::NotificationsToggled),
+            switch("Start with Windows", app.settings.start_on_boot, Message::StartOnBootToggled),
+            switch("Notify me about new mail and portal notifications", app.settings.notifications, Message::NotificationsToggled),
         ].spacing(10);
     let privacy = column![
             subheading("Privacy"),
@@ -1331,10 +1422,7 @@ fn settings<'a>(app: &'a App, ws: &'a Workspace) -> El<'a> {
             subheading("Updates"),
             text(format!("Version {}", update::CURRENT)).size(14),
             muted("New versions are published on GitHub. Updating downloads the new version, checks it, and restarts the app.").size(13),
-            toggler(app.settings.auto_update_check)
-                .label("Check for updates automatically")
-                .text_size(14)
-                .on_toggle(Message::AutoUpdateToggled),
+            switch("Check for updates automatically", app.settings.auto_update_check, Message::AutoUpdateToggled),
             row![secondary("Check for updates", Message::CheckForUpdates)],
         ].spacing(10);
     let troubleshooting = column![
@@ -1359,17 +1447,23 @@ fn settings<'a>(app: &'a App, ws: &'a Workspace) -> El<'a> {
 fn theme_choice<'a>(choice: AppTheme, selected: bool) -> El<'a> {
     let t = tokens(&choice.build());
     let bar = |w: f32, h: f32, color| container(Space::new(w, h)).style(theme::swatch(color, 2.0, None));
-    let preview = container(row![
-        container(column![bar(16.0, 4.0, t.muted), bar(16.0, 4.0, t.accent), bar(16.0, 4.0, t.muted)].spacing(5))
-            .padding([10, 7])
-            .height(Length::Fill)
-            .style(theme::swatch(t.sidebar, 0.0, None)),
-        container(column![bar(52.0, 6.0, t.text), bar(34.0, 4.0, t.muted), bar(24.0, 8.0, t.accent)].spacing(6))
-            .padding(10)
-            .width(Length::Fill),
-    ])
+    let preview = container(
+        row![
+            container(column![bar(14.0, 4.0, t.rail_muted), bar(14.0, 4.0, t.accent), bar(14.0, 4.0, t.rail_muted)].spacing(5))
+                .padding([9, 6])
+                .height(Length::Fill)
+                .style(theme::swatch(t.rail, 0.0, None)),
+            container(column![bar(44.0, 5.0, t.text), bar(28.0, 4.0, t.muted), bar(22.0, 8.0, t.accent)].spacing(6))
+                .padding(8)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::swatch(t.surface, 4.0, None)),
+        ]
+        .spacing(6),
+    )
+    .padding(iced::Padding { top: 5.0, bottom: 5.0, left: 2.0, right: 6.0 })
     .width(Length::Fill)
-    .height(64)
+    .height(66)
     .clip(true)
     .style(theme::swatch(t.bg, 6.0, Some(t.border)));
     button(column![preview, text(choice.name()).size(13).font(if selected { theme::SEMIBOLD } else { theme::REGULAR })].spacing(7))
@@ -1383,20 +1477,27 @@ fn theme_choice<'a>(choice: AppTheme, selected: bool) -> El<'a> {
 // ---------------------------------------------------------------- pieces
 
 pub(crate) fn page_header<'a>(title: String, subtitle: Option<String>, actions: Vec<El<'a>>) -> El<'a> {
-    let mut titles = column![text(title).size(26).font(theme::SEMIBOLD)].spacing(4);
+    let mut titles = column![text(title).size(28).font(theme::SEMIBOLD)].spacing(4);
     if let Some(s) = subtitle {
         titles = titles.push(muted(s).size(14));
     }
     row![titles.width(Length::Fill), Row::with_children(actions).spacing(8)].align_y(Alignment::Center).spacing(16).into()
 }
 
-/// Renders a `Load` state; `f` draws the loaded value.
-pub(crate) fn loaded<'a, T>(load: &'a Load<T>, loading: &'static str, retry: Message, f: impl FnOnce(&'a T) -> El<'a>) -> El<'a> {
-    match load {
-        Load::Idle | Load::Loading => container(loader(loading)).padding([8, 0]).into(),
-        Load::Failed(e) => column![banner(e.clone(), true, None), row![secondary("Try again", retry)]].spacing(10).into(),
-        Load::Ready(v) => f(v),
-    }
+/// Renders a `Load` state: `f` draws the loaded value and `placeholder` its
+/// shape until then. Each fades in from `ground`, what it sits on.
+pub(crate) fn loaded<'a, T>(load: &'a Load<T>, ground: motion::Ground, placeholder: impl FnOnce() -> El<'a>, retry: Message, f: impl FnOnce(&'a T) -> El<'a>) -> El<'a> {
+    let (state, shown) = match load {
+        Load::Idle | Load::Loading => ("loading", placeholder()),
+        Load::Failed(e) => ("failed", column![banner(e.clone()), row![secondary("Try again", retry)]].spacing(10).into()),
+        Load::Ready(v) => ("ready", f(v)),
+    };
+    motion::reveal(state.into(), ground, shown)
+}
+
+/// A placeholder for something that takes a while, under the train and why.
+pub(crate) fn slow<'a>(why: &'static str, placeholder: El<'a>) -> El<'a> {
+    column![loader(why), placeholder].spacing(16).into()
 }
 
 /// Cards in an even grid: equal widths, and every card in a row as tall as
@@ -1408,41 +1509,153 @@ fn card_grid<'a>(cards: Vec<El<'a>>, columns: usize) -> El<'a> {
         n if n >= 2 => 2,
         _ => 1,
     };
-    let mut grid = Column::new().spacing(COLUMN_GAP).width(Length::Fill);
-    let mut cards = cards.into_iter().peekable();
-    while cards.peek().is_some() {
-        let line: Vec<El<'a>> = cards
-            .by_ref()
-            .take(columns)
-            .map(|card| container(card).padding(20).width(Length::Fill).style(theme::panel).into())
-            .collect();
-        grid = grid.push(crate::equal_row::EqualRow::new(line, columns, COLUMN_GAP));
-    }
-    grid.into()
+    card_rows(cards.into_iter().map(panel).collect(), columns)
 }
 
 pub(crate) fn panel<'a>(content: impl Into<El<'a>>) -> El<'a> {
     container(content).padding(20).width(Length::Fill).style(theme::panel).into()
 }
 
-pub(crate) fn banner<'a>(msg: String, error: bool, dismiss: Option<Message>) -> El<'a> {
-    let mut r = row![text(msg).size(14).width(Length::Fill)].spacing(12).align_y(Alignment::Center);
-    if let Some(m) = dismiss {
-        r = r.push(button(text("Dismiss").size(13)).padding([4, 10]).style(theme::ghost_button).on_press(m));
-    }
-    container(r)
-        .padding([10, 14])
-        .width(Length::Fill)
-        .style(if error { theme::banner_error } else { theme::banner_info })
-        .into()
+/// Something that went wrong, said where it did.
+pub(crate) fn banner<'a>(msg: String) -> El<'a> {
+    container(text(msg).size(14)).padding([10, 14]).width(Length::Fill).style(theme::banner_error).into()
 }
 
 pub(crate) fn stat<'a>(label: &'a str, value: String) -> El<'a> {
     column![muted(label).size(13), text(value).size(24).font(theme::SEMIBOLD)].spacing(4).into()
 }
 
+/// Text someone else wrote, which can be in Arabic: shaped in full, with other
+/// fonts filling in for letters IBM Plex Sans doesn't have.
+pub(crate) fn written<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    text(s).shaping(text::Shaping::Advanced)
+}
+
+/// A short status on a tinted pill.
+pub(crate) fn badge<'a>(label: impl text::IntoFragment<'a>, mood: Mood) -> El<'a> {
+    container(text(label).size(12).font(theme::SEMIBOLD).wrapping(text::Wrapping::None)).padding([2, 9]).style(theme::badge(mood)).into()
+}
+
+/// A course's code in its colour, e.g. "DMET" over "703". Without a code, a bell.
+pub(crate) fn course_tile<'a>(code: &str) -> El<'a> {
+    let split = code.find(|c: char| c.is_ascii_digit()).unwrap_or(code.len());
+    let (letters, digits) = (code[..split].trim().to_string(), code[split..].trim().to_string());
+    let tone = theme::tone(code);
+    let inside: El<'a> = if code.is_empty() {
+        icons::muted(icons::BELL, 20.0).into()
+    } else {
+        let mut lines = Column::new().align_x(Alignment::Center);
+        if !letters.is_empty() {
+            lines = lines.push(text(letters).size(11).font(theme::MEDIUM).line_height(1.15).wrapping(text::Wrapping::None));
+        }
+        if !digits.is_empty() {
+            lines = lines.push(text(digits).size(15).font(theme::SEMIBOLD).line_height(1.15).wrapping(text::Wrapping::None));
+        }
+        lines.into()
+    };
+    let tile = container(inside).center_x(50).center_y(42).clip(true);
+    if code.is_empty() { tile.style(theme::initials).into() } else { tile.style(theme::tile(tone)).into() }
+}
+
+/// Someone's initials on a small square.
+pub(crate) fn avatar<'a>(name: &str, size: f32) -> El<'a> {
+    let letters = initials(name);
+    // A lone Arabic letter neither reads as a name nor centres, so those get a figure.
+    let inside: El<'a> = if letters.is_ascii() && !letters.is_empty() {
+        text(letters).size(size * 0.37).font(theme::SEMIBOLD).wrapping(text::Wrapping::None).into()
+    } else {
+        icons::icon(icons::PERSON, size * 0.55).into()
+    };
+    container(inside)
+        .center_x(size)
+        .center_y(size)
+        .style(theme::initials)
+        .into()
+}
+
+/// "Dina Waref Lamei" -> "DL", "ahmed.ali" -> "AA".
+fn initials(name: &str) -> String {
+    let words: Vec<char> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter_map(|w| w.chars().next())
+        .filter(|c| c.is_alphabetic())
+        .collect();
+    let picked = match words.as_slice() {
+        [] => return name.trim().chars().next().map(String::from).unwrap_or_default(),
+        [one] => vec![*one],
+        [first, .., last] => vec![*first, *last],
+    };
+    picked.into_iter().flat_map(char::to_uppercase).collect()
+}
+
+/// A mark with a solid bar under it, as long as the share earned.
+pub(crate) fn score<'a>(label: String, share: Option<f32>, width: f32) -> El<'a> {
+    const BAR: f32 = 5.0;
+    let share = share.unwrap_or(0.0);
+    let bar = motion::bar(width, BAR, share, theme::score_mood(share));
+    let label = text(label).size(15).font(theme::SEMIBOLD).wrapping(text::Wrapping::None);
+    column![container(label).align_right(width), bar].spacing(5).into()
+}
+
+/// A course's code as one solid line, e.g. "DMET 703".
+pub(crate) fn code_badge<'a>(code: &str) -> El<'a> {
+    container(text(code.to_string()).size(12).font(theme::SEMIBOLD).wrapping(text::Wrapping::None)).padding([2, 7]).style(theme::tile(theme::tone(code))).into()
+}
+
+/// Cuts text that won't fit on one line of `width`, going by the font's average letter.
+pub(crate) fn fit(s: &str, width: f32, size: f32) -> String {
+    let room = (width / (size * 0.53)).max(4.0) as usize;
+    if s.chars().count() <= room {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(room - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// An on/off setting. Clicking its label switches it too.
+fn switch<'a>(label: &'a str, on: bool, msg: fn(bool) -> Message) -> El<'a> {
+    button(row![motion::Switch { on }, text(label).size(14)].spacing(10).align_y(Alignment::Center))
+        .padding([2, 0])
+        .style(theme::plain_button)
+        .on_press(msg(!on))
+        .into()
+}
+
+/// A button with an icon before its label.
+pub(crate) fn icon_button<'a>(icon: Icon, label: &'a str, msg: Message) -> El<'a> {
+    button(row![icons::icon(icon, 16.0), text(label).size(14)].spacing(8).align_y(Alignment::Center))
+        .padding([8, 14])
+        .style(theme::secondary_button)
+        .on_press(msg)
+        .into()
+}
+
+pub(crate) fn refresh<'a>() -> El<'a> {
+    icon_button(icons::REFRESH, "Refresh", Message::Refresh)
+}
+
+/// The link in a card's corner to the full page.
+pub(crate) fn see_all<'a>(msg: Message) -> El<'a> {
+    button(row![text("See all").size(14).font(theme::MEDIUM), icons::accent(icons::CHEVRON, 14.0)].spacing(3).align_y(Alignment::Center))
+        .padding(0)
+        .style(theme::link_button)
+        .on_press(msg)
+        .into()
+}
+
+/// Cards in reading order, left to right, as tall as the tallest in their row.
+pub(crate) fn card_rows<'a>(cards: Vec<El<'a>>, columns: usize) -> El<'a> {
+    let columns = columns.clamp(1, cards.len().max(1));
+    let mut grid = Column::new().spacing(COLUMN_GAP).width(Length::Fill);
+    let mut cards = cards.into_iter().peekable();
+    while cards.peek().is_some() {
+        grid = grid.push(crate::equal_row::EqualRow::new(cards.by_ref().take(columns).collect(), columns, COLUMN_GAP));
+    }
+    grid.into()
+}
+
 fn field<'a>(placeholder: &'a str, value: &'a str, on_input: impl Fn(String) -> Message + 'a) -> iced::widget::TextInput<'a, Message> {
-    text_input(placeholder, value).on_input(on_input).padding(9).size(14).style(theme::input)
+    text_input(placeholder, value).on_input(on_input).padding([9, 13]).size(14).style(theme::input)
 }
 
 pub(crate) fn secondary<'a>(label: &'a str, msg: Message) -> El<'a> {
@@ -1470,7 +1683,7 @@ pub(crate) fn muted<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a
 }
 
 pub(crate) fn accent_text<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
-    text(s).style(|t: &Theme| text::Style { color: Some(tokens(t).accent) })
+    text(s).style(|t: &Theme| text::Style { color: Some(tokens(t).link) })
 }
 
 /// "ahmed.ali" -> "Ahmed".

@@ -62,7 +62,7 @@ impl GpaCalc {
             .iter()
             .filter_map(|r| {
                 let (hours, grade) = (number(&r.hours)?, number(&r.grade)?);
-                (hours > 0.0 && (0.7..=5.0).contains(&grade)).then(|| GradedCourse { name: r.name.clone(), hours, grade })
+                (hours > 0.0 && portal::GRADES.contains(&grade)).then(|| GradedCourse { name: r.name.clone(), hours, grade })
             })
             .collect()
     }

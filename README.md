@@ -49,7 +49,8 @@ deleting them again; it never sends. In the app, Settings → Troubleshooting sa
 | `src/mail.rs` | EWS reading, searching, attachments and sending |
 | `src/creds.rs` | Saved sign-in in Windows Credential Manager |
 | `src/main.rs`, `src/views.rs`, `src/screens.rs` | App state and screens |
-| `src/theme.rs`, `src/settings.rs`, `src/tools.rs`, `src/equal_row.rs` | Themes, preferences, downloads, calculators, layout |
+| `src/motion.rs`, `src/skeleton.rs`, `src/toast.rs` | Animations, loading placeholders, and the messages at the bottom right |
+| `src/theme.rs`, `src/icons.rs`, `src/settings.rs`, `src/tools.rs`, `src/equal_row.rs` | Themes, icons, preferences, downloads, calculators, layout |
 | `src/pdf.rs` | In-app PDF viewing with Windows' built-in PDF engine |
 | `src/update.rs` | Checking GitHub releases and updating in place |
 | `src/bin/probe.rs` | Saves real pages for writing parsers |

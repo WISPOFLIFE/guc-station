@@ -1,14 +1,20 @@
 //! Screens built on parsed portal data (guc::academic) rather than raw tables:
 //! the week schedule, today's classes, exams, grades, attendance and CMS.
 
-use crate::theme::{self, tokens};
-use crate::views::{COLUMN_GAP, accent_text, banner, ghost, link, loaded, loader, masonry, muted, page_header, panel, secondary, subheading};
+use crate::icons;
+use crate::motion::{self, button};
+use crate::skeleton;
+use crate::theme::{self, Mood, SlotState, tokens};
+use crate::views::{
+    COLUMN_GAP, WIDE_PAGE, accent_text, badge, banner, card_rows, code_badge, course_tile, fit, icon_button, loaded, loader, masonry, muted, page_header, panel, refresh, score, secondary,
+    see_all, slow, subheading,
+};
 use crate::tools;
 use crate::{Load, Message, PdfSource, Screen, Workspace};
 use chrono::{Datelike, Local, NaiveDate, NaiveTime};
-use guc::academic::{Class, CmsWeek, CourseAttendance, CourseGrades, Exam, Quiz, Schedule};
+use guc::academic::{AbsenceLevel, Class, CmsWeek, CourseAttendance, CourseGrades, Exam, Quiz, Schedule};
 use guc::portal::Section;
-use iced::widget::{Column, Row, Space, button, column, container, horizontal_rule, horizontal_space, row, text, text_input, tooltip};
+use iced::widget::{Column, Row, Space, column, container, horizontal_rule, horizontal_space, row, text, text_input, tooltip};
 use iced::{Alignment, Element, Length, Theme};
 
 type El<'a> = Element<'a, Message>;
@@ -18,18 +24,23 @@ const WEEK: [&str; 6] = ["Saturday", "Sunday", "Monday", "Tuesday", "Wednesday",
 const MIN_SLOT_HEIGHT: f32 = 78.0;
 const MAX_SLOT_HEIGHT: f32 = 170.0;
 /// Tall enough to also fit the full course name.
-const SLOT_WITH_TITLE: f32 = 106.0;
+const SLOT_WITH_TITLE: f32 = 92.0;
 
 fn portal_actions(ws: &Workspace, s: Section) -> Vec<El<'_>> {
-    vec![secondary("Refresh", Message::Refresh), secondary("Open on portal", Message::OpenInBrowser(ws.sections[&s].to_string()))]
+    vec![refresh(), icon_button(icons::EXTERNAL, "Open on portal", Message::OpenInBrowser(ws.sections[&s].to_string()))]
 }
 
-/// Shows the section page's load state until `parsed` exists.
-fn while_loading<'a>(ws: &'a Workspace, s: Section, what: &'static str) -> El<'a> {
+/// The section page's load state, until there's something parsed to show.
+fn while_loading<'a>(ws: &'a Workspace, s: Section, placeholder: El<'a>) -> El<'a> {
     match ws.page(s) {
-        Load::Failed(e) => column![banner(e.clone(), true, None), secondary("Try again", Message::Refresh)].spacing(10).into(),
-        _ => loader(what),
+        Load::Failed(e) => motion::reveal("failed".into(), motion::PAGE, column![banner(e.clone()), secondary("Try again", Message::Refresh)].spacing(10)),
+        _ => motion::reveal("loading".into(), motion::PAGE, placeholder),
     }
+}
+
+/// What `while_loading` was standing in for.
+fn ready(content: El<'_>) -> El<'_> {
+    motion::reveal("ready".into(), motion::PAGE, content)
 }
 
 // ---------------------------------------------------------------- schedule
@@ -42,6 +53,9 @@ fn kind_label(kind: &str) -> &str {
         other => other,
     }
 }
+
+/// Below this page width, class slots are too narrow for whole words like "Tutorial".
+const NARROW_WEEK: f32 = 820.0;
 
 fn period_bounds(period: &str) -> Option<(NaiveTime, NaiveTime)> {
     let (a, b) = period.split_once('-')?;
@@ -74,18 +88,17 @@ fn live_period(s: &Schedule) -> (Option<usize>, Option<usize>) {
 
 pub fn schedule(ws: &Workspace) -> El<'_> {
     let header = page_header("Class schedule".into(), None, portal_actions(ws, Section::Schedule));
-    let Some(s) = &ws.schedule else { return column![header, while_loading(ws, Section::Schedule, "Loading your schedule…")].spacing(20).into() };
+    // The week fills the window: six rows share the height left under the header.
+    let slot_height = ((ws.size.height - 56.0 - 36.0 - 20.0 - 40.0 - 44.0) / WEEK.len() as f32 - 8.0).clamp(MIN_SLOT_HEIGHT, MAX_SLOT_HEIGHT);
+    let Some(s) = &ws.schedule else { return column![header, while_loading(ws, Section::Schedule, skeleton::week(slot_height))].spacing(20).into() };
     if s.is_empty() {
-        return column![header, panel(muted("The portal has no classes on your schedule.").size(14))].spacing(20).into();
+        return column![header, ready(panel(muted("The portal has no classes on your schedule.").size(14)))].spacing(20).into();
     }
 
     let today = today_name();
     let (current, next) = live_period(s);
     let periods = s.periods.len().max(s.days.iter().map(|d| d.slots.len()).max().unwrap_or(0));
     let ordinal = ["1st", "2nd", "3rd", "4th", "5th", "6th", "7th", "8th"];
-
-    // The week fills the window: six rows share the height left under the header.
-    let slot_height = ((ws.size.height - 56.0 - 62.0 - 20.0 - 40.0 - 44.0) / WEEK.len() as f32 - 8.0).clamp(MIN_SLOT_HEIGHT, MAX_SLOT_HEIGHT);
 
     let mut head = Row::new().spacing(8).push(Space::with_width(96));
     for i in 0..periods {
@@ -105,23 +118,37 @@ pub fn schedule(ws: &Workspace) -> El<'_> {
         let is_today = day == today;
         let slots = day_slots(s, day);
         let label = if is_today {
-            column![accent_text(day).size(14).font(theme::SEMIBOLD), accent_text("Today").size(11)].spacing(2)
+            column![accent_text(day).size(14).font(theme::SEMIBOLD), accent_text("Today").size(12)].spacing(2)
         } else {
             column![text(day).size(14).font(theme::MEDIUM)]
         };
         let mut r = Row::new().spacing(8).push(container(label).width(96).height(slot_height).align_y(Alignment::Center));
         for i in 0..periods {
             let classes = slots.and_then(|sl| sl.get(i)).map(Vec::as_slice).unwrap_or(&[]);
-            let live = is_today && (current == Some(i) || (current.is_none() && next == Some(i)));
-            r = r.push(slot_cell(classes, live, slot_height));
+            let state = if is_today { slot_state(s, i, current, next) } else { SlotState::Plain };
+            r = r.push(slot_cell(classes, state, slot_height, ws.content_width() < NARROW_WEEK));
         }
         grid = grid.push(r);
     }
 
-    column![header, panel(grid)].spacing(20).into()
+    column![header, ready(panel(grid))].spacing(20).into()
 }
 
-fn slot_cell(classes: &[Class], live: bool, height: f32) -> El<'_> {
+/// Where a period of today stands right now.
+fn slot_state(s: &Schedule, period: usize, current: Option<usize>, next: Option<usize>) -> SlotState {
+    let over = s.periods.get(period).and_then(|p| period_bounds(p)).is_some_and(|(_, end)| end <= Local::now().time());
+    if current == Some(period) {
+        SlotState::Now
+    } else if current.is_none() && next == Some(period) {
+        SlotState::Next
+    } else if over {
+        SlotState::Finished
+    } else {
+        SlotState::Plain
+    }
+}
+
+fn slot_cell(classes: &[Class], state: SlotState, height: f32, narrow: bool) -> El<'_> {
     if classes.is_empty() {
         return container(Space::new(Length::Fill, Length::Fill))
             .width(Length::FillPortion(1))
@@ -129,93 +156,135 @@ fn slot_cell(classes: &[Class], live: bool, height: f32) -> El<'_> {
             .style(theme::slot_free)
             .into();
     }
-    let lecture = classes.iter().any(|c| c.kind == "Lecture");
     let body = Column::with_children(classes.iter().map(|c| {
-        let mut content = column![
-            text(c.code.as_str()).size(14).font(theme::SEMIBOLD),
-            row![muted(kind_label(&c.kind)).size(12), text(c.room.as_str()).size(12)].spacing(8),
-        ]
-        .spacing(3);
-        if height >= SLOT_WITH_TITLE && !c.title.is_empty() {
-            content = content.push(muted(c.title.as_str()).size(12));
+        let kind = if narrow { c.kind.as_str() } else { kind_label(&c.kind) };
+        let mut content = column![slot_code(&c.code, state)].spacing(5);
+        // Two classes in a short slot show only their codes; the rest is in the tooltip.
+        if height >= SLOT_WITH_TITLE || classes.len() == 1 {
+            content = content.push(text(format!("{kind} · {}", c.room)).size(12).style(theme::slot_detail(state)));
         }
-        let tip = if c.title.is_empty() { c.group.clone() } else { format!("{} · {}", c.title, c.group) };
-        tooltip(content, container(text(tip).size(12)).padding([6, 10]).style(theme::panel), tooltip::Position::Top).into()
+        if height >= SLOT_WITH_TITLE && !c.title.is_empty() && classes.len() == 1 {
+            content = content.push(text(c.title.as_str()).size(12).line_height(1.2));
+        }
+        class_tip(c, content.into())
     }))
     .spacing(6);
     container(body)
-        .padding([9, 11])
+        .padding([9, 12])
         .width(Length::FillPortion(1))
         .height(height)
-        .style(theme::slot_class(lecture, live))
+        .clip(true)
+        .style(theme::slot_class(state))
         .into()
 }
 
-/// Home's "Today" panel: the day's classes, marking the one on now or next.
-pub fn today(ws: &Workspace) -> El<'_> {
-    let head = row![subheading("Today"), horizontal_space(), link("Full week", Message::Navigate(Screen::Section(Section::Schedule)))]
-        .align_y(Alignment::Center);
-    let body: El<'_> = match &ws.schedule {
-        None => match ws.page(Section::Schedule) {
-            Load::Failed(_) => muted("Couldn't load your schedule.").size(14).into(),
-            _ => loader("Loading your schedule…"),
-        },
-        Some(s) => {
-            let today = today_name();
-            let (current, next) = live_period(s);
-            let classes: Vec<(usize, &Class)> = day_slots(s, &today)
-                .map(|sl| sl.iter().enumerate().flat_map(|(i, cs)| cs.iter().map(move |c| (i, c))).collect())
-                .unwrap_or_default();
-            if classes.is_empty() {
-                muted(match next_class_day(s, &today) {
-                    Some(day) => format!("No classes today. Your next class day is {day}."),
-                    None => "No classes today.".into(),
-                })
-                .size(14)
-                .into()
-            } else {
-                let mut col = Column::new().spacing(0);
-                let mut tagged = false;
-                for (n, (i, c)) in classes.iter().enumerate() {
-                    let tag = if current == Some(*i) {
-                        Some("Now")
-                    } else if !tagged && current.is_none() && next.is_some_and(|nx| *i >= nx) {
-                        Some("Next")
-                    } else {
-                        None
-                    };
-                    tagged |= tag.is_some();
-                    let finished = s.periods.get(*i).and_then(|p| period_bounds(p)).is_some_and(|(_, end)| end <= Local::now().time());
-                    let time = s.periods.get(*i).map(|p| p.replace('-', "–")).unwrap_or_default();
-                    let name = if c.title.is_empty() { c.code.clone() } else { format!("{}  {}", c.code, c.title) };
-                    let line = row![
-                        muted(time).size(13).width(104),
-                        column![
-                            text(name).size(14).font(if finished { theme::REGULAR } else { theme::MEDIUM }),
-                            muted(format!("{} · {}", kind_label(&c.kind), c.room)).size(12),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        accent_text(tag.unwrap_or("")).size(12).font(theme::SEMIBOLD),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center);
-                    if n > 0 {
-                        col = col.push(horizontal_rule(1).style(theme::hairline));
-                    }
-                    col = col.push(container(line).padding([9, 0]));
-                }
-                col.into()
-            }
-        }
-    };
-    panel(column![head, body].spacing(12))
+/// The course code on a slot: its colour, or plain where the slot itself says more.
+fn slot_code<'a>(code: &str, state: SlotState) -> El<'a> {
+    match state {
+        SlotState::Now | SlotState::Finished => text(code.to_string()).size(13).font(theme::SEMIBOLD).line_height(iced::Pixels(20.0)).into(),
+        _ => code_badge(code),
+    }
 }
 
-/// How many classes the Today panel lists, for page layout.
-pub fn today_count(ws: &Workspace) -> usize {
-    let slots = ws.schedule.as_ref().and_then(|s| day_slots(s, &today_name()));
-    slots.map_or(0, |sl| sl.iter().map(Vec::len).sum())
+/// Everything about the class, on hover.
+fn class_tip<'a>(c: &Class, content: El<'a>) -> El<'a> {
+    let tip = [c.title.as_str(), kind_label(&c.kind), c.room.as_str(), c.group.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    tooltip(content, container(text(tip).size(12)).padding([6, 10]).style(theme::dialog), tooltip::Position::Top).into()
+}
+
+/// Width of the next-exam card beside Home's day.
+pub const NEXT_EXAM_WIDTH: f32 = 320.0;
+const STRIP_SLOT: f32 = 106.0;
+/// Height of Home's day card once the schedule is in: the slots, a heading and padding.
+pub const DAY_STRIP: f32 = STRIP_SLOT + 22.0 + 14.0 + 40.0;
+
+/// Home's day: every period side by side, with the class on now filled in. On
+/// a day without classes it shows the next day that has some.
+pub fn day_strip(ws: &Workspace) -> El<'_> {
+    let full_week = see_all(Message::Navigate(Screen::Section(Section::Schedule)));
+    let Some(s) = &ws.schedule else {
+        let body: El<'_> = match ws.page(Section::Schedule) {
+            Load::Failed(_) => muted("Couldn't load your schedule.").size(14).into(),
+            _ => skeleton::day(STRIP_SLOT),
+        };
+        let body = motion::reveal("loading".into(), motion::CARD, body);
+        return panel(column![row![subheading("Today"), horizontal_space(), full_week], body].spacing(14));
+    };
+    let today = today_name();
+    let busy = |day: &str| day_slots(s, day).is_some_and(|sl| sl.iter().any(|c| !c.is_empty()));
+    let (day, heading, note) = if busy(&today) {
+        (Some(today.as_str()), "Today", None)
+    } else {
+        match next_class_day(s, &today) {
+            Some(day) => (Some(day), day, Some("No classes today. This is your next class day.")),
+            None => (None, "Today", Some("No classes on your schedule.")),
+        }
+    };
+    let is_today = day == Some(today.as_str());
+    let mut head = row![subheading(heading).line_height(iced::Pixels(22.0))].spacing(10).align_y(Alignment::Center);
+    if let Some(note) = note {
+        head = head.push(muted(note).size(13));
+    }
+    let head = head.push(horizontal_space()).push(full_week);
+    let Some(slots) = day.and_then(|d| day_slots(s, d)) else { return panel(head) };
+
+    let (current, next) = live_period(s);
+    let periods = s.periods.len().max(slots.len());
+    // What a slot can say depends on how wide it is.
+    let beside = if ws.content_width() >= WIDE_PAGE && !upcoming_exams(ws).is_empty() { NEXT_EXAM_WIDTH + COLUMN_GAP } else { 0.0 };
+    let slot_width = (ws.content_width() - beside - 40.0 + 8.0) / periods.max(1) as f32 - 8.0;
+    let (narrow, roomy) = (slot_width < 135.0, slot_width >= 225.0);
+    let mut strip = Row::new().spacing(8);
+    for i in 0..periods {
+        let state = if is_today { slot_state(s, i, current, next) } else { SlotState::Plain };
+        let time = s.periods.get(i).map(|p| p.replace('-', "–")).unwrap_or_default();
+        let classes = slots.get(i).map(Vec::as_slice).unwrap_or(&[]);
+        let cell: El<'_> = match classes.first() {
+            None => container(column![muted(time).size(12), muted("Free").size(13)].spacing(5))
+                .padding([11, 13])
+                .width(Length::FillPortion(1))
+                .height(STRIP_SLOT)
+                .style(theme::slot_free)
+                .into(),
+            Some(c) => {
+                let tag = match state {
+                    SlotState::Now => "Now",
+                    SlotState::Next => "Next",
+                    _ => "",
+                };
+                // The tag leaves no room for both times in a narrow slot.
+                let time = if narrow && !tag.is_empty() { time.split('–').next().unwrap_or_default().to_string() } else { time };
+                let kind = if roomy { kind_label(&c.kind) } else { c.kind.as_str() };
+                let more = if classes.len() > 1 { format!(" +{}", classes.len() - 1) } else { String::new() };
+                let place = text(format!("{kind} · {}{more}", c.room)).size(12).style(theme::slot_detail(state)).wrapping(text::Wrapping::None);
+                // The name over a code badge, or only the code where the name doesn't fit.
+                let (middle, bottom): (El<'_>, El<'_>) = if narrow || c.title.is_empty() {
+                    (container(slot_code(&c.code, state)).height(34).into(), place.into())
+                } else {
+                    let short = c.code.rsplit(' ').next().unwrap_or(&c.code);
+                    (
+                        text(c.title.as_str()).size(14).font(theme::SEMIBOLD).line_height(1.2).height(34).into(),
+                        row![slot_code(if roomy { &c.code } else { short }, state), place].spacing(8).align_y(Alignment::Center).into(),
+                    )
+                };
+                let content = column![
+                    row![text(time).size(12).style(theme::slot_detail(state)).width(Length::Fill), text(tag).size(12).font(theme::SEMIBOLD)],
+                    middle,
+                    bottom,
+                ]
+                .spacing(5);
+                container(class_tip(c, content.into()))
+                    .padding([11, 13])
+                    .width(Length::FillPortion(1))
+                    .height(STRIP_SLOT)
+                    .clip(true)
+                    .style(theme::slot_class(state))
+                    .into()
+            }
+        };
+        strip = strip.push(cell);
+    }
+    panel(column![head, motion::reveal("ready".into(), motion::CARD, strip)].spacing(14))
 }
 
 fn next_class_day(s: &Schedule, today: &str) -> Option<&'static str> {
@@ -235,61 +304,43 @@ fn upcoming_exams(ws: &Workspace) -> Vec<&Exam> {
     list
 }
 
-/// Height of Home's next-exam panel, or 0 when it isn't shown.
-pub fn next_exam_height(ws: &Workspace) -> f32 {
-    match upcoming_exams(ws).len() {
-        0 => 0.0,
-        1 => 128.0,
-        _ => 150.0,
-    }
-}
-
-/// Home's countdown to the next exam. Nothing at all when none is coming up,
-/// which is most of the semester.
+/// Home's countdown to the next exam, the same height as the day beside it.
+/// Nothing at all when none is coming up, which is most of the semester.
 pub fn next_exam(ws: &Workspace) -> Option<El<'_>> {
     let upcoming = upcoming_exams(ws);
     let e = *upcoming.first()?;
     let date = e.date?;
-    let days = (date - Local::now().date_naive()).num_days();
-    let (big, small) = match days {
-        0 => ("Today".to_string(), format!("at {}", e.start)),
-        1 => ("1".to_string(), "day left".to_string()),
-        n => (n.to_string(), "days left".to_string()),
+    let when = match (date - Local::now().date_naive()).num_days() {
+        0 => "Today".to_string(),
+        1 => "Tomorrow".to_string(),
+        n => format!("In {n} days"),
     };
-    let countdown = column![accent_text(big).size(if days == 0 { 20 } else { 28 }).font(theme::SEMIBOLD), muted(small).size(12)]
-        .spacing(0)
-        .align_x(Alignment::Center)
-        .width(84);
     let name = if e.course.is_empty() { e.code.as_str() } else { e.course.as_str() };
-    let mut when = vec![date.format("%a %-d %b").to_string(), format!("{}–{}", e.start, e.end)];
-    if !e.kind.is_empty() {
-        when.push(e.kind.clone());
-    }
-    let course = column![text(name).size(15).font(theme::SEMIBOLD), muted(when.join(" · ")).size(12)].spacing(3).width(Length::Fill);
-    let place = column![text(e.hall.as_str()).size(14), muted("Hall").size(12)].spacing(3).width(96);
-    let seat = column![text(e.seat.as_str()).size(20).font(theme::SEMIBOLD), muted("Seat").size(12)]
-        .spacing(1)
-        .align_x(Alignment::End)
-        .width(56);
-
-    let head = row![subheading("Next exam"), horizontal_space(), link("All exams", Message::Navigate(Screen::Section(Section::Exams)))]
+    let head = row![subheading("Next exam").line_height(iced::Pixels(22.0)), badge(when, Mood::Accent), horizontal_space(), see_all(Message::Navigate(Screen::Section(Section::Exams)))]
+        .spacing(10)
         .align_y(Alignment::Center);
-    let mut body = column![head, row![countdown, course, place, seat].spacing(16).align_y(Alignment::Center)].spacing(12);
-    if let Some(then) = upcoming.get(1) {
-        let rest = upcoming.len() - 2;
-        let more = if rest > 0 { format!(", then {rest} more") } else { String::new() };
-        let then_name = if then.course.is_empty() { then.code.as_str() } else { then.course.as_str() };
-        let then_date = then.date.map(|d| d.format("%a %-d %b").to_string()).unwrap_or_default();
-        body = body.push(muted(format!("After that: {then_name} on {then_date}{more}")).size(12));
-    }
-    Some(panel(body))
+    let course = row![
+        course_tile(&e.code),
+        column![
+            text(fit(name, 215.0, 14.0)).size(14).font(theme::SEMIBOLD).wrapping(text::Wrapping::None),
+            muted(format!("{} · {}–{}", date.format("%a %-d %b"), e.start, e.end)).size(12),
+        ]
+        .spacing(3),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    let place = row![
+        column![muted("Hall").size(12), text(fit(&e.hall, 170.0, 14.0)).size(14).font(theme::MEDIUM)].spacing(2).width(Length::Fill),
+        column![muted("Seat").size(12), text(e.seat.as_str()).size(14).font(theme::SEMIBOLD)].spacing(2).width(60),
+    ];
+    Some(panel(container(column![head, course, place].spacing(14)).height(DAY_STRIP - 40.0)))
 }
 
 pub fn exams(ws: &Workspace) -> El<'_> {
     let header = page_header("Exam schedule".into(), None, portal_actions(ws, Section::Exams));
-    let Some(list) = &ws.exams else { return column![header, while_loading(ws, Section::Exams, "Loading your exam seats…")].spacing(20).into() };
+    let Some(list) = &ws.exams else { return column![header, while_loading(ws, Section::Exams, skeleton::exams())].spacing(20).into() };
     if list.is_empty() {
-        return column![header, panel(muted("No exam seats have been published yet.").size(14))].spacing(20).into();
+        return column![header, ready(panel(muted("No exam seats have been published yet.").size(14)))].spacing(20).into();
     }
     let today = Local::now().date_naive();
     let mut upcoming: Vec<&Exam> = list.iter().filter(|e| e.date.is_none_or(|d| d >= today)).collect();
@@ -315,7 +366,7 @@ fn exam_group<'a>(title: &'a str, list: &[&'a Exam], today: NaiveDate, past: boo
         }
         rows = rows.push(exam_row(e, today, past));
     }
-    column![subheading(title), panel(rows)].spacing(10).into()
+    panel(column![subheading(title), rows].spacing(8))
 }
 
 fn exam_row(e: &Exam, today: NaiveDate, past: bool) -> El<'_> {
@@ -330,12 +381,12 @@ fn exam_row(e: &Exam, today: NaiveDate, past: bool) -> El<'_> {
         let k = tokens(t);
         text::Style { color: Some(if past { k.muted } else { k.text }) }
     };
-    let date_block = column![
-        text(day).size(24).font(theme::SEMIBOLD).style(fade),
-        muted(month).size(12),
-    ]
-    .align_x(Alignment::Center)
-    .width(56);
+    let date_block = container(
+        column![text(day).size(20).font(theme::SEMIBOLD).line_height(1.1), text(month).size(12).line_height(1.2)].align_x(Alignment::Center),
+    )
+    .center_x(54)
+    .center_y(54)
+    .style(theme::badge_tile(if past { Mood::Quiet } else { Mood::Accent }));
     let course = column![
         text(e.course.as_str()).size(15).font(theme::SEMIBOLD).style(fade),
         muted(format!("{} · {} · {}", e.code, e.day, e.kind)).size(12),
@@ -344,7 +395,7 @@ fn exam_row(e: &Exam, today: NaiveDate, past: bool) -> El<'_> {
     .width(Length::Fill);
     let time = column![
         text(format!("{}–{}", e.start, e.end)).size(14).style(fade),
-        if past { muted(when).size(12) } else { accent_text(when).size(12).font(theme::MEDIUM) },
+        if past { muted(when).size(12) } else { accent_text(when).size(12).font(theme::SEMIBOLD) },
     ]
     .spacing(3)
     .width(120);
@@ -372,9 +423,10 @@ fn course_title(label: &str) -> (String, String) {
 
 pub fn grades(ws: &Workspace) -> El<'_> {
     let mut actions = portal_actions(ws, Section::Grades);
-    actions.push(ghost("Grade calculator", Message::Navigate(Screen::GradeCalc)));
+    actions.push(icon_button(icons::SLIDERS, "Grade calculator", Message::Navigate(Screen::GradeCalc)));
     let header = page_header("Grades".into(), Some("Quiz, assignment and midterm marks published so far".into()), actions);
-    let body = loaded(&ws.grades, "Collecting grades from each of your courses…", Message::Refresh, |courses| {
+    let placeholder = || slow("Collecting grades from each of your courses…", skeleton::grades(ws.columns(420.0)));
+    let body = loaded(&ws.grades, motion::PAGE, placeholder, Message::Refresh, |courses| {
         if courses.is_empty() {
             return panel(muted("No courses this semester.").size(14));
         }
@@ -384,14 +436,18 @@ pub fn grades(ws: &Workspace) -> El<'_> {
     column![header, body].spacing(20).into()
 }
 
+/// Every mark's meter is this wide, so they line up down a card.
+const SCORE_WIDTH: f32 = 116.0;
+
 fn course_grades(c: &CourseGrades) -> El<'_> {
     let (code, name) = course_title(&c.course);
-    let mut col = Column::new().spacing(10).push(
-        row![text(name).size(16).font(theme::SEMIBOLD).width(Length::Fill), muted(code).size(13)].align_y(Alignment::Center),
-    );
+    let mut head = row![course_tile(&code), text(name).size(16).font(theme::SEMIBOLD).width(Length::Fill)].spacing(12).align_y(Alignment::Center);
     if let Some(m) = &c.midterm {
-        col = col.push(row![text("Midterm").size(14).width(Length::Fill), text(format!("{}%", m.trim().parse().map(trim).unwrap_or_else(|_: std::num::ParseFloatError| m.clone()))).size(14).font(theme::SEMIBOLD)]);
+        let percent = m.trim().parse::<f32>().ok();
+        let shown = format!("{}%", percent.map(trim).unwrap_or_else(|| m.clone()));
+        head = head.push(column![muted("Midterm").size(12), score(shown, percent.map(|p| p / 100.0), SCORE_WIDTH)].spacing(4).align_x(Alignment::End));
     }
+    let mut col = Column::new().spacing(10).push(head);
     // Group question rows under their quiz or assignment.
     let mut groups: Vec<(&str, Vec<&Quiz>)> = Vec::new();
     for q in &c.quizzes {
@@ -404,33 +460,28 @@ fn course_grades(c: &CourseGrades) -> El<'_> {
         col = col.push(muted("Nothing published yet.").size(14));
     }
     for (name, parts) in groups {
-        let score: f32 = parts.iter().filter_map(|q| q.score).sum();
+        let score_sum: f32 = parts.iter().filter_map(|q| q.score).sum();
         let max: f32 = parts.iter().filter_map(|q| q.max).sum();
         // An unmarked item has no score at all, which is different from zero.
         let graded = parts.iter().any(|q| q.score.is_some());
-        let pct = (graded && max > 0.0).then(|| score / max * 100.0);
-        let shown = if graded { format!("{} / {}", trim(score), trim(max)) } else { format!("Not marked / {}", trim(max)) };
+        let share = (graded && max > 0.0).then(|| score_sum / max);
+        let mark = if graded { format!("{} / {}", trim(score_sum), trim(max)) } else { "Not marked".to_string() };
         let staff = parts.first().map(|q| q.staff.as_str()).unwrap_or("");
         col = col.push(horizontal_rule(1).style(theme::hairline));
-        col = col.push(
-            row![
-                column![text(name).size(14).font(theme::MEDIUM), muted(staff).size(12)].spacing(2).width(Length::Fill),
-                muted(pct.map(|p| format!("{p:.0}%")).unwrap_or_default()).size(13).width(56),
-                text(shown).size(15).font(theme::SEMIBOLD),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        );
+        let mut title = column![text(name).size(14).font(theme::MEDIUM)].spacing(2).width(Length::Fill);
+        if !staff.is_empty() {
+            title = title.push(muted(staff).size(12));
+        }
+        col = col.push(row![title, score(mark, share, SCORE_WIDTH)].spacing(12).align_y(Alignment::Center));
         if parts.len() > 1 {
+            let mut questions = Column::new().spacing(5).padding(iced::Padding { left: 14.0, right: 10.0, ..Default::default() });
             for q in parts {
-                col = col.push(
-                    row![
-                        muted(q.element.as_str()).size(12).width(Length::Fill),
-                        muted(format!("{} / {}", q.score.map(trim).unwrap_or("–".into()), q.max.map(trim).unwrap_or("–".into()))).size(12),
-                    ]
-                    .padding([0, 0]),
-                );
+                questions = questions.push(row![
+                    muted(q.element.as_str()).size(13).width(Length::Fill),
+                    muted(format!("{} / {}", q.score.map(trim).unwrap_or("–".into()), q.max.map(trim).unwrap_or("–".into()))).size(13),
+                ]);
             }
+            col = col.push(questions);
         }
     }
     panel(col)
@@ -443,78 +494,69 @@ fn trim(v: f32) -> String {
 
 // ---------------------------------------------------------------- attendance
 
-/// Share of recorded sessions missed at which each warning level starts.
-/// GUC drops a course past 25%.
-const ATTENDANCE_LIMIT: f32 = 0.25;
-const LEVEL_STARTS: [f32; 3] = [0.10, 0.15, 0.20];
-
-/// 0 is fine, 1 to 3 are warning levels, 4 is past the limit.
-fn attendance_level(c: &CourseAttendance) -> (usize, f32) {
-    let total = c.sessions.len();
-    if total == 0 {
-        return (0, 0.0);
-    }
-    let share = c.absences() as f32 / total as f32;
-    let level = if share > ATTENDANCE_LIMIT { 4 } else { LEVEL_STARTS.iter().filter(|&&s| share >= s).count() };
-    (level, share)
-}
-
-fn level_name(level: usize) -> &'static str {
+fn level_mood(level: AbsenceLevel) -> Mood {
     match level {
-        0 => "Fine",
-        1 => "Level 1 warning",
-        2 => "Level 2 warning",
-        3 => "Level 3 warning",
-        _ => "Past the limit",
+        AbsenceLevel::Fine => Mood::Good,
+        AbsenceLevel::First => Mood::Notice,
+        AbsenceLevel::Second => Mood::Warning,
+        AbsenceLevel::Dropped => Mood::Danger,
     }
 }
 
-/// How many more sessions can be missed, if no more are recorded, before
-/// passing the limit.
-fn absences_left(c: &CourseAttendance) -> usize {
-    let allowed = (c.sessions.len() as f32 * ATTENDANCE_LIMIT).floor() as usize;
-    allowed.saturating_sub(c.absences())
+fn level_name(level: AbsenceLevel) -> &'static str {
+    match level {
+        AbsenceLevel::Fine => "Fine",
+        AbsenceLevel::First => "Level 1",
+        AbsenceLevel::Second => "Level 2",
+        AbsenceLevel::Dropped => "Level 3",
+    }
+}
+
+/// "1 tutorial or lab a week", "2 tutorials or labs a week".
+fn per_week(n: usize) -> String {
+    if n == 1 { "1 tutorial or lab a week".into() } else { format!("{n} tutorials or labs a week") }
 }
 
 pub fn attendance(ws: &Workspace) -> El<'_> {
     let header = page_header(
         "Attendance".into(),
-        Some("Sessions your instructors have recorded. Missing more than 25% of a course drops it.".into()),
+        Some("Sessions your instructors have recorded. Missing more than three weeks' worth of tutorials and labs drops a course.".into()),
         portal_actions(ws, Section::Attendance),
     );
-    let body = loaded(&ws.attendance, "Collecting attendance from each of your courses…", Message::Refresh, |courses| {
+    let placeholder = || slow("Collecting attendance from each of your courses…", skeleton::attendance(ws.columns(420.0)));
+    let body = loaded(&ws.attendance, motion::PAGE, placeholder, Message::Refresh, |courses| {
         if courses.is_empty() {
             return panel(muted("No courses this semester.").size(14));
         }
-        let mut warned: Vec<(&CourseAttendance, usize, f32)> = courses
+        let mut warned: Vec<(&CourseAttendance, AbsenceLevel)> = courses
             .iter()
-            .map(|c| {
-                let (level, share) = attendance_level(c);
-                (c, level, share)
-            })
-            .filter(|(c, level, _)| *level > 0 || c.warning.is_some())
+            .map(|c| (c, c.absence_level()))
+            .filter(|(c, level)| *level != AbsenceLevel::Fine || c.warning.is_some())
             .collect();
-        warned.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.total_cmp(&a.2)));
+        warned.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.counted_absences().cmp(&a.0.counted_absences())));
         let summary: El<'_> = if warned.is_empty() {
-            panel(muted("No attendance warnings. You're under 10% absences in every course.").size(14))
+            panel(muted("No attendance warnings in any course.").size(14))
         } else {
-            let mut list = Column::new().spacing(8).push(subheading("Warnings"));
-            for (c, level, share) in &warned {
+            // Wide enough for the longest label in the list, so the names line up.
+            let badges = if warned.iter().any(|(_, level)| *level == AbsenceLevel::Fine) { 112 } else { 64 };
+            let mut list = Column::new().spacing(10).push(subheading("Warnings"));
+            for (c, level) in &warned {
                 let (code, name) = c.course.split_once(" - ").unwrap_or(("", c.course.as_str()));
-                let label = if *level > 0 { level_name(*level).to_string() } else { "Portal warning".to_string() };
+                let (label, mood) = if *level != AbsenceLevel::Fine { (level_name(*level), level_mood(*level)) } else { ("Portal warning", Mood::Notice) };
                 list = list.push(
                     row![
-                        level_text(label, (*level).max(1)).size(13).font(theme::SEMIBOLD).width(140),
-                        text(name).size(14).width(Length::Fill),
+                        container(badge(label, mood)).width(badges),
+                        text(name).size(14).font(theme::MEDIUM),
                         muted(code).size(12),
-                        muted(format!("{:.0}% missed", share * 100.0)).size(12).width(90),
+                        horizontal_space(),
+                        muted(format!("{} of {} absences", c.counted_absences(), c.allowed_absences())).size(13),
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),
                 );
             }
             list = list.push(
-                muted("Levels start at 10%, 15% and 20% of recorded sessions missed, counted by this app. A warning from the portal itself is what counts officially.")
+                muted("Level 1 comes after a week's worth of missed tutorials and labs, Level 2 after two weeks', and a course is dropped past three weeks': more than 3 absences with one a week, more than 6 with two. Counted by this app; the portal's own warning is what counts officially.")
                     .size(12),
             );
             panel(list)
@@ -528,53 +570,21 @@ pub fn attendance(ws: &Workspace) -> El<'_> {
     column![header, body].spacing(20).into()
 }
 
-/// Text coloured by how serious a warning level is.
-fn level_text<'a>(s: impl text::IntoFragment<'a>, level: usize) -> text::Text<'a> {
-    text(s).style(move |t: &Theme| {
-        let k = tokens(t);
-        text::Style { color: Some(match level {
-            0 => k.muted,
-            1 | 2 => k.accent,
-            _ => k.danger,
-        }) }
-    })
-}
-
-/// A bar filling up toward the 25% limit.
-fn limit_bar<'a>(share: f32, level: usize) -> El<'a> {
-    let filled = ((share / ATTENDANCE_LIMIT).min(1.0) * 100.0).round() as u16;
-    let fill = move |t: &Theme| {
-        let k = tokens(t);
-        container::Style {
-            background: Some(match level {
-                0 => k.muted,
-                1 | 2 => k.accent,
-                _ => k.danger,
-            }
-            .into()),
-            border: iced::Border { radius: 3.0.into(), ..Default::default() },
-            ..Default::default()
-        }
-    };
-    let track = |t: &Theme| container::Style {
-        background: Some(tokens(t).border.into()),
-        border: iced::Border { radius: 3.0.into(), ..Default::default() },
-        ..Default::default()
-    };
-    let mut bar = Row::new();
-    if filled > 0 {
-        bar = bar.push(container(Space::new(Length::Fill, 6)).width(Length::FillPortion(filled)).style(fill));
-    }
-    if filled < 100 {
-        bar = bar.push(Space::new(Length::FillPortion(100 - filled), 6));
-    }
-    container(bar).width(Length::Fill).style(track).into()
+/// One mark for each absence the course allows, filled in as they're used up.
+fn absence_marks<'a>(missed: usize, allowed: usize, level: AbsenceLevel) -> El<'a> {
+    Row::with_children((0..allowed).map(|i| {
+        let mood = if i < missed { level_mood(if level == AbsenceLevel::Fine { AbsenceLevel::First } else { level }) } else { Mood::Quiet };
+        let used = if i < missed { 1.0 } else { 0.0 };
+        motion::bar(Length::FillPortion(1), 8.0, used, mood).delay(i as f32 * 0.07).into()
+    }))
+    .spacing(5)
+    .into()
 }
 
 fn course_attendance(c: &CourseAttendance) -> El<'_> {
     let total = c.sessions.len();
     let missed = c.absences();
-    let (level, share) = attendance_level(c);
+    let level = c.absence_level();
     let (code, name) = c.course.split_once(" - ").unwrap_or(("", c.course.as_str()));
     let missed_list = c
         .sessions
@@ -587,37 +597,49 @@ fn course_attendance(c: &CourseAttendance) -> El<'_> {
         .collect::<Vec<_>>()
         .join(", ");
 
-    let mut info = column![
-        row![text(name).size(15).font(theme::SEMIBOLD), muted(code).size(12)].spacing(8).align_y(Alignment::Center),
-        muted(if total == 0 { "No sessions recorded yet".to_string() } else { format!("Attended {} of {total} recorded sessions", total - missed) }).size(13),
+    let mut head = row![
+        course_tile(code),
+        column![
+            text(name).size(15).font(theme::SEMIBOLD),
+            muted(if total == 0 { "No sessions recorded yet".to_string() } else { format!("Attended {} of {total} recorded sessions", total - missed) }).size(13),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
     ]
-    .spacing(3)
-    .width(Length::Fill);
-    if !missed_list.is_empty() {
-        info = info.push(muted(format!("Missed: {missed_list}")).size(12));
+    .spacing(12)
+    .align_y(Alignment::Center);
+    if level != AbsenceLevel::Fine {
+        head = head.push(badge(level_name(level), level_mood(level)));
     }
+
+    let mut card = column![head].spacing(14);
     if total > 0 {
-        let left = absences_left(c);
-        let status = if level == 4 {
-            format!("{}: {:.0}% missed", level_name(level), share * 100.0)
-        } else {
-            format!("{} · {:.0}% missed · {left} more before 25%", level_name(level), share * 100.0)
+        let (counted, allowed) = (c.counted_absences(), c.allowed_absences());
+        let status = match (level, c.absences_left()) {
+            (AbsenceLevel::Dropped, _) => format!("{counted} absences, {allowed} allowed"),
+            (_, 0) => "No more absences allowed".to_string(),
+            (_, 1) => "1 more absence allowed".to_string(),
+            (_, left) => format!("{left} more absences allowed"),
         };
-        info = info.push(column![limit_bar(share, level), level_text(status, level).size(12)].spacing(5));
+        card = card.push(
+            column![
+                absence_marks(counted, allowed, level),
+                row![
+                    text(status).size(13).font(theme::MEDIUM).width(Length::Fill),
+                    muted(per_week(c.weekly_sessions())).size(12),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8),
+        );
+    }
+    if !missed_list.is_empty() {
+        card = card.push(muted(format!("Missed: {missed_list}")).size(12));
     }
     if let Some(w) = &c.warning {
-        info = info.push(banner(format!("Portal warning: {w}"), true, None));
+        card = card.push(banner(format!("Portal warning: {w}")));
     }
-    let count = column![
-        text(missed.to_string()).size(24).font(theme::SEMIBOLD).style(move |t: &Theme| {
-            let k = tokens(t);
-            text::Style { color: Some(if missed == 0 { k.muted } else { k.text }) }
-        }),
-        muted(if missed == 1 { "absence" } else { "absences" }).size(12),
-    ]
-    .align_x(Alignment::End)
-    .width(80);
-    row![info, count].spacing(16).align_y(Alignment::Center).into()
+    card.into()
 }
 
 // ---------------------------------------------------------------- CMS
@@ -630,45 +652,41 @@ pub fn cms(ws: &Workspace) -> El<'_> {
 }
 
 fn cms_courses(ws: &Workspace) -> El<'_> {
-    let header = page_header("CMS".into(), None, vec![secondary("Refresh", Message::Refresh)]);
-    let body = loaded(&ws.cms.home, "Loading your courses from the CMS…", Message::Refresh, |_| {
+    let header = page_header("CMS".into(), Some("Choose a course to see its files".into()), vec![refresh()]);
+    let body = loaded(&ws.cms.home, motion::PAGE, || skeleton::cms_courses(ws.columns(340.0)), Message::Refresh, |_| {
         if ws.cms.courses.is_empty() {
             return panel(muted("No courses were found on your CMS home page.").size(14));
         }
-        let mut list = Vec::new();
-        for c in &ws.cms.courses {
-            list.push((
-                button(
-                    row![
-                        text(c.code.as_str()).size(14).font(theme::SEMIBOLD).width(96),
-                        text(c.name.as_str()).size(14).width(Length::Fill),
-                        muted(c.season.as_str()).size(12),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                )
-                .padding([12, 12])
-                .width(Length::Fill)
-                .style(theme::list_row(false))
-                .on_press(Message::OpenCourse(c.name.clone(), c.url.clone()))
-                .into(),
-                1,
-            ));
-        }
-        panel(masonry(list, ws.columns(460.0)))
+        let cards = ws.cms.courses.iter().map(|c| {
+            button(
+                row![
+                    course_tile(&c.code),
+                    column![text(c.name.as_str()).size(15).font(theme::SEMIBOLD), muted(c.season.as_str()).size(13)].spacing(3).width(Length::Fill),
+                    icons::muted(icons::CHEVRON, 18.0),
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
+            )
+            .padding([18, 18])
+            .width(Length::Fill)
+            .style(theme::card_button)
+            .on_press(Message::OpenCourse(c.name.clone(), c.url.clone()))
+            .into()
+        });
+        card_rows(cards.collect(), ws.columns(340.0))
     });
     column![header, body].spacing(20).into()
 }
 
 fn cms_course<'a>(ws: &'a Workspace, title: &'a str, load: &'a Load<guc::page::Page>) -> El<'a> {
-    let mut actions = vec![ghost("All courses", Message::CloseCourse), secondary("Refresh", Message::Refresh)];
+    let mut actions = vec![icon_button(icons::BACK, "All courses", Message::CloseCourse), refresh()];
     if let Load::Ready(p) = load {
         if let Some(pz) = p.links.iter().find(|l| l.href.host_str().is_some_and(|h| h.contains("piazza"))) {
             actions.push(secondary("Piazza", Message::OpenInBrowser(pz.href.to_string())));
         }
     }
     let header = page_header(title.to_string(), None, actions);
-    let body = loaded(load, "Loading course content…", Message::Refresh, |_| {
+    let body = loaded(load, motion::PAGE, || skeleton::lists(4, ws.columns(480.0), 3), Message::Refresh, |_| {
         let weeks = &ws.cms.weeks;
         if weeks.is_empty() {
             return panel(muted("Nothing has been posted to this course yet.").size(14));
@@ -678,20 +696,22 @@ fn cms_course<'a>(ws: &'a Workspace, title: &'a str, load: &'a Load<guc::page::P
         kinds.dedup();
         let chip = |label: String, value: Option<String>| {
             let active = ws.cms.kind == value;
-            button(text(label).size(13))
-                .padding([6, 12])
+            button(text(label).size(13).font(theme::MEDIUM))
+                .padding([7, 14])
                 .style(theme::nav_item(active))
                 .on_press(Message::CmsKind(value))
         };
+        let picked = ws.cms.kind.as_deref().map_or(Some(0), |picked| kinds.iter().position(|k| *k == picked).map(|i| i + 1));
         let mut chips = Row::new().spacing(4).push(chip("All".into(), None));
         for k in kinds {
             chips = chips.push(chip(k.to_string(), Some(k.to_string())));
         }
-        let search = text_input("Search files", &ws.cms.filter).on_input(Message::CmsFilter).padding(9).size(14).style(theme::input).width(260);
+        let search = text_input("Search files", &ws.cms.filter).on_input(Message::CmsFilter).padding([9, 13]).size(14).style(theme::input).width(260);
 
-        let mut col = Column::new().spacing(18).push(row![chips, horizontal_space(), search].align_y(Alignment::Center));
-        let shown: Vec<_> = weeks.iter().filter_map(|w| cms_week(ws, w).map(|block| (block, w.items.len() + 2))).collect();
-        col = col.push(if shown.is_empty() { panel(muted("No files match.").size(14)) } else { masonry(shown, ws.columns(480.0)) });
+        let mut col = Column::new().spacing(18).push(row![motion::slide(chips, picked), horizontal_space(), search].align_y(Alignment::Center));
+        let shown: Vec<_> = weeks.iter().filter_map(|w| cms_week(ws, w)).collect();
+        let files = if shown.is_empty() { panel(muted("No files match.").size(14)) } else { card_rows(shown, ws.columns(480.0)) };
+        col = col.push(motion::reveal(motion::key(&ws.cms.kind), motion::PAGE, files));
         col.into()
     });
     column![header, body].spacing(20).into()
@@ -721,14 +741,17 @@ fn cms_week<'a>(ws: &'a Workspace, w: &'a CmsWeek) -> Option<El<'a>> {
         }
         // "3 - CSEN701_Lecture02_Overview of Processors" reads better with underscores as spaces.
         let title = i.title.replace('_', " ");
-        let mut line = row![column![text(title).size(14), muted(i.kind.as_str()).size(12)].spacing(2).width(Length::Fill)]
+        let mut line = row![
+            icons::muted(icons::FILE, 20.0),
+            column![text(title).size(14).font(theme::MEDIUM), muted(i.kind.as_str()).size(12)].spacing(2).width(Length::Fill),
+        ]
             .spacing(12)
             .align_y(Alignment::Center);
         if tools::is_pdf_name(i.url.path()) {
             let folder = ws.cms.course.as_ref().map(|(t, _)| t.clone()).unwrap_or_else(|| "Files".into());
             line = line.push(
                 button(text("View").size(13).font(theme::MEDIUM))
-                    .padding([4, 10])
+                    .padding([5, 12])
                     .style(theme::secondary_button)
                     .on_press(Message::ViewPdf(PdfSource::Cms { url: i.url.clone(), title: i.title.clone(), folder })),
             );
@@ -742,7 +765,7 @@ fn cms_week<'a>(ws: &'a Workspace, w: &'a CmsWeek) -> Option<El<'a>> {
             .on_press(Message::OpenLink(i.url.clone(), i.title.clone())),
         );
     }
-    Some(column![subheading_owned(heading), panel(list)].spacing(10).into())
+    Some(panel(column![subheading_owned(heading), list].spacing(6)))
 }
 
 fn most_common_kind(w: &CmsWeek) -> String {
@@ -766,7 +789,7 @@ fn subheading_owned<'a>(s: String) -> iced::widget::Text<'a> {
 pub fn transcript(ws: &Workspace) -> El<'_> {
     let header = page_header("Transcript".into(), None, portal_actions(ws, Section::Transcript));
     if let Load::Failed(e) = ws.page(Section::Transcript) {
-        return column![header, banner(e.clone(), true, None), secondary("Try again", Message::Refresh)].spacing(20).into();
+        return column![header, banner(e.clone()), secondary("Try again", Message::Refresh)].spacing(20).into();
     }
 
     // Cumulative GPA and the year picker.
@@ -778,16 +801,16 @@ pub fn transcript(ws: &Workspace) -> El<'_> {
                     muted(if label.is_empty() { "Cumulative GPA".to_string() } else { format!("Cumulative GPA · {label}") }).size(13),
                     row![
                         text(format!("{gpa:.2}")).size(34).font(theme::SEMIBOLD),
-                        text(guc::portal::letter(*gpa)).size(18).font(theme::SEMIBOLD).style(theme::grade_text(guc::portal::letter(*gpa))),
+                        grade_chip(guc::portal::letter(*gpa), 16.0),
                     ]
-                    .spacing(10)
-                    .align_y(Alignment::End),
+                    .spacing(12)
+                    .align_y(Alignment::Center),
                 ]
                 .spacing(4)
                 .width(Length::Fill),
             )
         }
-        None => summary = summary.push(container(loader("Loading your transcript…")).width(Length::Fill)),
+        None => summary = summary.push(column![muted("Cumulative GPA").size(13), skeleton::gpa()].spacing(8).width(Length::Fill)),
     }
     let years = ws.transcript_years();
     if !years.is_empty() {
@@ -805,17 +828,30 @@ pub fn transcript(ws: &Workspace) -> El<'_> {
         summary = summary.push(secondary("Use in GPA calculator", Message::GpaFromTranscript));
     }
 
-    let mut col = Column::new().spacing(16).push(header).push(panel(summary));
-    if let Some(y) = &ws.transcript_loading {
-        col = col.push(loader(format!("Loading {y}… The portal can make the transcript wait up to a minute between requests.")));
+    let col = Column::new().spacing(16).push(header).push(panel(summary));
+    let (shown, seasons): (_, El<'_>) = if let Some(y) = &ws.transcript_loading {
+        let wait = loader(format!("Loading {y}… The portal can make the transcript wait up to a minute between requests."));
+        (motion::key(("loading", y)), column![wait, skeleton::lists(2, ws.columns(440.0), 5)].spacing(16).into())
     } else if let Some(t) = year {
-        if t.seasons.is_empty() {
-            col = col.push(panel(muted(format!("No grades recorded for {} yet.", t.year)).size(14)));
-        }
-        let items = t.seasons.iter().map(|s| (season(s), s.courses.len() + 2)).collect();
-        col = col.push(masonry(items, ws.columns(440.0)));
+        let items: Vec<_> = t.seasons.iter().map(|s| (season(s), s.courses.len() + 2)).collect();
+        let none = || panel(muted(format!("No grades recorded for {} yet.", t.year)).size(14));
+        (motion::key(("ready", &t.year)), if items.is_empty() { none() } else { masonry(items, ws.columns(440.0)) })
+    } else if ws.page(Section::Transcript).ready().is_none() {
+        ("first".into(), skeleton::lists(2, ws.columns(440.0), 5))
+    } else {
+        return col.into();
+    };
+    col.push(motion::reveal(shown, motion::PAGE, seasons)).into()
+}
+
+fn grade_chip<'a>(letter: &str, size: f32) -> El<'a> {
+    if letter.trim().is_empty() {
+        return Space::with_width(0).into();
     }
-    col.into()
+    container(text(letter.trim().to_string()).size(size).font(theme::SEMIBOLD).wrapping(text::Wrapping::None))
+        .padding([2, 8])
+        .style(theme::grade_chip(letter))
+        .into()
 }
 
 fn season(s: &guc::academic::Season) -> El<'_> {
@@ -836,9 +872,9 @@ fn season(s: &guc::academic::Season) -> El<'_> {
         col = col.push(
             row![
                 text(c.name.as_str()).size(14).width(Length::Fill),
-                text(c.letter.as_str()).size(14).font(theme::SEMIBOLD).style(theme::grade_text(&c.letter)).width(36),
-                muted(c.numeric.map(trim).unwrap_or_default()).size(13).width(44),
-                muted(c.hours.map(|h| format!("{} h", trim(h))).unwrap_or_default()).size(13).width(44),
+                muted(c.hours.map(|h| format!("{} h", trim(h))).unwrap_or_default()).size(13).width(40),
+                muted(c.numeric.map(trim).unwrap_or_default()).size(13).width(32),
+                container(grade_chip(&c.letter, 13.0)).width(46),
             ]
             .spacing(12)
             .align_y(Alignment::Center)
@@ -855,11 +891,12 @@ pub fn evaluations(ws: &Workspace) -> El<'_> {
         "Evaluations".into(),
         Some("Course and staff evaluations open on the portal for this season".into()),
         vec![
-            secondary("Refresh", Message::Refresh),
-            secondary("Open on portal", Message::OpenInBrowser(ws.sections[&Section::CourseEvaluation].to_string())),
+            refresh(),
+            icon_button(icons::EXTERNAL, "Open on portal", Message::OpenInBrowser(ws.sections[&Section::CourseEvaluation].to_string())),
         ],
     );
-    let body = loaded(&ws.evaluations, "Checking each course and staff member…", Message::Refresh, |(courses, staff)| {
+    let placeholder = || slow("Checking each course and staff member…", skeleton::lists(2, ws.columns(420.0), 5));
+    let body = loaded(&ws.evaluations, motion::PAGE, placeholder, Message::Refresh, |(courses, staff)| {
         let pending = courses.iter().chain(staff).filter(|e| !e.done).count();
         let total = courses.len() + staff.len();
         let summary: El<'_> = if total == 0 {
@@ -892,14 +929,10 @@ fn eval_group<'a>(title: &'a str, list: &'a [guc::academic::Evaluation]) -> El<'
         if n > 0 {
             rows = rows.push(horizontal_rule(1).style(theme::hairline));
         }
-        let status: El<'_> = if e.done {
-            muted("Evaluated").size(13).into()
-        } else {
-            accent_text("Not evaluated yet").size(13).font(theme::MEDIUM).into()
-        };
+        let status = if e.done { badge("Evaluated", Mood::Good) } else { badge("To do", Mood::Accent) };
         rows = rows.push(
             row![text(e.name.as_str()).size(14).width(Length::Fill), status].align_y(Alignment::Center).padding([10, 0]),
         );
     }
-    column![subheading(title), panel(rows)].spacing(10).into()
+    panel(column![subheading(title), rows].spacing(8))
 }

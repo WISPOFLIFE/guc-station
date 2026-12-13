@@ -135,7 +135,7 @@ pub fn graded_courses(page: &Page) -> Vec<GradedCourse> {
             let (Some(h), Some(g)) = (row.get(hc).and_then(|c| number(c)), row.get(gc).and_then(|c| number(c))) else {
                 continue;
             };
-            if (0.7..=6.0).contains(&g) && h > 0.0 {
+            if GRADES.contains(&g) && h > 0.0 {
                 out.push(GradedCourse { name: row.get(name_col).cloned().unwrap_or_default(), hours: h, grade: g });
             }
         }
@@ -148,13 +148,19 @@ pub fn gpa(courses: &[GradedCourse]) -> Option<f32> {
     (hours > 0.0).then(|| courses.iter().map(|c| c.hours * c.grade).sum::<f32>() / hours)
 }
 
-/// GUC's letter for a numeric grade (German scale).
+/// The grades GUC gives, best to worst. From 5.0 on is a fail.
+pub const GRADES: std::ops::RangeInclusive<f32> = 0.7..=6.0;
+
+/// GUC's letter for a numeric grade or GPA. Each letter starts at its own
+/// grade and runs up to the next one: 1.7 to 1.99 is a B+, 2.0 to 2.29 a B.
 pub fn letter(grade: f32) -> &'static str {
-    const SCALE: [(f32, &str); 12] = [
-        (0.7, "A+"), (1.0, "A"), (1.3, "A-"), (1.7, "B+"), (2.0, "B"), (2.3, "B-"),
-        (2.7, "C+"), (3.0, "C"), (3.3, "C-"), (3.7, "D+"), (4.0, "D"), (5.0, "F"),
+    const SCALE: [(i32, &str); 11] = [
+        (500, "F"), (400, "D"), (370, "D+"), (330, "C-"), (300, "C"), (270, "C+"),
+        (230, "B-"), (200, "B"), (170, "B+"), (130, "A-"), (100, "A"),
     ];
-    SCALE.iter().find(|(g, _)| grade <= *g + 0.001).map(|(_, l)| *l).unwrap_or("F")
+    // To two decimals, as shown, so the letter always matches the number beside it.
+    let hundredths = (grade * 100.0).round() as i32;
+    SCALE.iter().find(|(from, _)| hundredths >= *from).map_or("A+", |(_, letter)| letter)
 }
 
 pub fn number(s: &str) -> Option<f32> {
@@ -176,8 +182,19 @@ mod tests {
         let c = graded_courses(&p);
         assert_eq!(c.len(), 2);
         assert_eq!(gpa(&c), Some(1.25));
-        assert_eq!(letter(1.25), "A-");
-        assert_eq!(letter(0.7), "A+");
+    }
+
+    #[test]
+    fn letters_follow_gucs_table() {
+        let table = [
+            ("A+", 0.7, 0.99), ("A", 1.0, 1.29), ("A-", 1.3, 1.69), ("B+", 1.7, 1.99), ("B", 2.0, 2.29), ("B-", 2.3, 2.69),
+            ("C+", 2.7, 2.99), ("C", 3.0, 3.29), ("C-", 3.3, 3.69), ("D+", 3.7, 3.99), ("D", 4.0, 4.99), ("F", 5.0, 6.0),
+        ];
+        for (name, best, worst) in table {
+            assert_eq!((letter(best), letter(worst)), (name, name), "{best} to {worst}");
+        }
+        // Shown as 2.00, so it gets the letter for 2.00.
+        assert_eq!(letter(1.996), "B");
     }
 
     #[test]

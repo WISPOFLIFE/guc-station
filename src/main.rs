@@ -2,6 +2,8 @@
 
 mod desktop;
 mod equal_row;
+mod icons;
+mod motion;
 #[cfg(windows)]
 mod pdf;
 /// Elsewhere the viewer explains itself and the file can still be downloaded.
@@ -20,7 +22,9 @@ mod pdf {
 }
 mod screens;
 mod settings;
+mod skeleton;
 mod theme;
+mod toast;
 mod tools;
 mod update;
 mod views;
@@ -34,6 +38,7 @@ use guc::creds;
 use iced::widget::{scrollable, text_editor};
 use iced::{Size, Subscription, Task, Theme, window};
 use settings::Settings;
+use toast::{Toast, Toasts};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,6 +64,7 @@ fn main() -> iced::Result {
         return Ok(());
     }
     update::clean_up();
+    motion::set_still(!desktop::animations_on());
     // Kept until the app quits; dropping it removes the icon.
     let _tray = desktop::tray();
     // Started with Windows: stay in the tray, unless there's no saved sign-in to use.
@@ -388,7 +394,7 @@ pub struct Workspace {
     pub mail: MailState,
     pub gpa: tools::GpaCalc,
     pub calc: tools::GradeCalc,
-    pub notice: Option<Notice>,
+    pub toasts: Toasts,
     /// Parsed from the schedule and exam pages when they load.
     pub schedule: Option<academic::Schedule>,
     pub exams: Option<Vec<academic::Exam>>,
@@ -411,12 +417,6 @@ pub struct Workspace {
     pub detail: Option<Detail>,
     pub saving_pages: bool,
     pub size: Size,
-}
-
-#[derive(Debug, Clone)]
-pub enum Notice {
-    Info(String),
-    Error(String),
 }
 
 pub struct Detail {
@@ -500,7 +500,10 @@ pub enum Message {
     Back(Section),
     SavePageHtml(Section),
     OpenInBrowser(String),
-    DismissNotice,
+    CloseToast(u64),
+    /// It has finished sliding off.
+    ToastGone(u64),
+    OpenFolder(PathBuf),
 
     CmsLoaded(Result<Page, String>),
     OpenCourse(String, Url),
@@ -515,7 +518,8 @@ pub enum Message {
     EvaluationsLoaded(Result<(Vec<Evaluation>, Vec<Evaluation>), String>),
     /// A CMS item: its URL and the title shown for it.
     OpenLink(Url, String),
-    Downloaded(Result<PathBuf, String>),
+    /// These three name the toast that said they were under way.
+    Downloaded(u64, Result<PathBuf, String>),
 
     ViewPdf(PdfSource),
     PdfLoaded(u64, Result<(Arc<pdf::Document>, Arc<Vec<u8>>), String>),
@@ -536,7 +540,7 @@ pub enum Message {
     MailMessage(Result<mail::Message, String>),
     MailImages(String, Vec<mail::MailImage>, usize),
     SaveAttachment(mail::Attachment),
-    AttachmentSaved(Result<PathBuf, String>),
+    AttachmentSaved(u64, Result<PathBuf, String>),
     MailBody(text_editor::Action),
     ComposeStart(mail::Compose),
     ComposeResume,
@@ -558,7 +562,7 @@ pub enum Message {
     GpaFromTranscript,
     Calc(tools::CalcMsg),
     SaveDiagnostics,
-    DiagnosticsSaved(Result<(usize, PathBuf), String>),
+    DiagnosticsSaved(u64, Result<(usize, PathBuf), String>),
 
     ThemePicked(theme::AppTheme),
     CheckForUpdates,
@@ -862,7 +866,7 @@ impl App {
                         self.settings.save();
                         if let Session::SignedIn(ws) = &mut self.session {
                             if changed {
-                                ws.notice = Some(Notice::Info(format!("Downloads now go to {}. Files saved before stay where they are.", dir.display())));
+                                ws.toasts.show(Toast::done("Downloads folder changed", format!("New files go to {}. Ones saved before stay where they are.", dir.display())));
                             }
                             ws.downloads = dir;
                         }
@@ -944,7 +948,7 @@ impl Workspace {
             mail: MailState { folder: Folder::Inbox, offset: 0, list: Load::Idle, open_id: None, open: Load::Idle, body: text_editor::Content::new(), images: Load::Idle, images_failed: 0, query: String::new(), active_query: String::new(), draft: None, composing: false },
             gpa: tools::GpaCalc::default(),
             calc: tools::GradeCalc::default(),
-            notice: None,
+            toasts: Toasts::default(),
             schedule: None,
             exams: None,
             grades: Load::Idle,
@@ -983,6 +987,7 @@ impl Workspace {
             || self.mail.images.is_loading()
             || self.mail.draft.as_ref().is_some_and(|d| d.sending)
             || self.transcript_loading.is_some()
+            || self.toasts.is_busy()
     }
 
     pub fn page(&self, s: Section) -> &Load<Page> {
@@ -1290,7 +1295,9 @@ impl Workspace {
                             }
                         }
                     }
-                    Err(e) => self.notice = Some(Notice::Error(format!("Couldn't load the {label} transcript: {e}"))),
+                    Err(e) => {
+                        self.toasts.show(Toast::failed(format!("Couldn't load the {label} transcript"), e));
+                    }
                 }
             }
             Message::GradesLoaded(r) => self.grades = r.into(),
@@ -1345,13 +1352,18 @@ impl Workspace {
             }
             Message::SavePageHtml(s) => {
                 if let Some(p) = self.page(s).ready() {
-                    self.notice = Some(match settings::save_page(&format!("{s:?}"), &p.html) {
-                        Ok(path) => Notice::Info(format!("Saved the raw page to {}", path.display())),
-                        Err(e) => Notice::Error(format!("Couldn't save the page: {e}")),
-                    });
+                    let toast = match settings::save_page(&format!("{s:?}"), &p.html) {
+                        Ok(path) => Toast::saved(&path),
+                        Err(e) => Toast::failed("Couldn't save the page", e.to_string()),
+                    };
+                    self.toasts.show(toast);
                 }
             }
-            Message::DismissNotice => self.notice = None,
+            Message::CloseToast(id) => self.toasts.close(id),
+            Message::ToastGone(id) => self.toasts.gone(id),
+            Message::OpenFolder(folder) => {
+                let _ = opener::open(folder);
+            }
 
             Message::CmsLoaded(r) => {
                 if let Ok(p) = &r {
@@ -1386,18 +1398,19 @@ impl Workspace {
                     return Task::none();
                 }
                 let folder = self.cms.course.as_ref().map(|(t, _)| t.clone()).unwrap_or_else(|| "Files".into());
-                self.notice = Some(Notice::Info(format!("Downloading {}…", tools::saved_name(&title, &url))));
+                let toast = self.toasts.show(Toast::busy("Downloading", tools::saved_name(&title, &url)));
                 let client = self.client.clone();
-                return Task::perform(tools::download(client, url, title, folder, self.downloads.clone()), Message::Downloaded);
+                return Task::perform(tools::download(client, url, title, folder, self.downloads.clone()), move |r| Message::Downloaded(toast, r));
             }
-            Message::Downloaded(r) => {
-                self.notice = Some(match r {
+            Message::Downloaded(toast, r) => {
+                let outcome = match r {
                     Ok(path) => {
                         let _ = opener::open(&path);
-                        Notice::Info(format!("Saved to {}", path.display()))
+                        Toast::saved(&path)
                     }
-                    Err(e) => Notice::Error(format!("Download failed: {e}")),
-                });
+                    Err(e) => Toast::failed("Download failed", e),
+                };
+                self.toasts.replace(toast, outcome);
             }
 
             Message::ViewPdf(source) => {
@@ -1478,9 +1491,9 @@ impl Workspace {
                 if let Some(v) = &mut self.pdf {
                     v.saving = false;
                 }
-                self.notice = Some(match r {
-                    Ok(path) => Notice::Info(format!("Saved to {}", path.display())),
-                    Err(e) => Notice::Error(format!("Couldn't save it: {e}")),
+                self.toasts.show(match r {
+                    Ok(path) => Toast::saved(&path),
+                    Err(e) => Toast::failed("Couldn't save the PDF", e),
                 });
             }
             Message::ClosePdf => self.pdf = None,
@@ -1539,23 +1552,26 @@ impl Workspace {
                 return task;
             }
             Message::SaveAttachment(attachment) => {
-                self.notice = Some(Notice::Info(format!("Downloading {}…", tools::attachment_file_name(&attachment.name))));
-                return Task::perform(tools::save_attachment(self.client.clone(), attachment, self.downloads.clone()), Message::AttachmentSaved);
+                let toast = self.toasts.show(Toast::busy("Downloading", tools::attachment_file_name(&attachment.name)));
+                return Task::perform(tools::save_attachment(self.client.clone(), attachment, self.downloads.clone()), move |r| Message::AttachmentSaved(toast, r));
             }
-            Message::AttachmentSaved(r) => {
-                self.notice = Some(match r {
+            Message::AttachmentSaved(toast, r) => {
+                let outcome = match r {
                     Ok(path) if tools::safe_to_open(&path) => {
                         let _ = opener::open(&path);
-                        Notice::Info(format!("Saved to {}", path.display()))
+                        Toast::saved(&path)
                     }
                     Ok(path) => {
                         if let Some(folder) = path.parent() {
                             let _ = opener::open(folder);
                         }
-                        Notice::Info(format!("Saved to {}. This type of file can run programs, so it wasn't opened; only open it if you trust the sender.", path.display()))
+                        let Toast { title, folder, .. } = Toast::saved(&path);
+                        let why = "This type of file can run programs, so it wasn't opened. Only open it if you trust the sender.";
+                        Toast { folder, ..Toast::note(title, why) }
                     }
-                    Err(e) => Notice::Error(format!("Download failed: {e}")),
-                });
+                    Err(e) => Toast::failed("Download failed", e),
+                };
+                self.toasts.replace(toast, outcome);
             }
             Message::MailImages(id, shown, failed) => {
                 if self.mail.open_id.as_deref() == Some(id.as_str()) {
@@ -1580,7 +1596,7 @@ impl Workspace {
             Message::ComposeStart(kind) => {
                 if self.mail.draft.as_ref().is_some_and(Draft::has_content) {
                     self.mail.composing = true;
-                    self.notice = Some(Notice::Info("Send or discard this draft before starting another message.".into()));
+                    self.toasts.show(Toast::note("You have a draft open", "Send or discard it before starting another message."));
                     return Task::none();
                 }
                 let original = self.mail.open.ready().filter(|_| kind != mail::Compose::New);
@@ -1598,7 +1614,7 @@ impl Workspace {
                 Ok(()) => {
                     self.mail.draft = None;
                     self.mail.composing = false;
-                    self.notice = Some(Notice::Info("Message sent.".into()));
+                    self.toasts.show(Toast::done("Message sent", ""));
                     if self.mail.folder == Folder::Sent {
                         return self.load_mail(true);
                     }
@@ -1644,7 +1660,7 @@ impl Workspace {
                         .filter_map(|c| Some(portal::GradedCourse { name: c.name.clone(), hours: c.hours?, grade: c.numeric? }))
                         .collect();
                     if courses.is_empty() {
-                        self.notice = Some(Notice::Error("No graded courses were found on the transcript page for this year.".into()));
+                        self.toasts.show(Toast::failed("Nothing to fill in", "No graded courses were found on the transcript for this year."));
                     } else {
                         self.gpa = tools::GpaCalc::from_courses(&courses);
                         self.screen = Screen::Gpa;
@@ -1659,15 +1675,16 @@ impl Workspace {
             Message::Calc(m) => self.calc.update(m),
             Message::SaveDiagnostics => {
                 self.saving_pages = true;
-                self.notice = Some(Notice::Info("Saving pages… this takes about a minute.".into()));
-                return Task::perform(tools::save_diagnostics(self.client.clone(), self.sections.clone()), Message::DiagnosticsSaved);
+                let toast = self.toasts.show(Toast::busy("Saving pages", "This takes about a minute."));
+                return Task::perform(tools::save_diagnostics(self.client.clone(), self.sections.clone()), move |r| Message::DiagnosticsSaved(toast, r));
             }
-            Message::DiagnosticsSaved(r) => {
+            Message::DiagnosticsSaved(toast, r) => {
                 self.saving_pages = false;
-                self.notice = Some(match r {
-                    Ok((n, dir)) => Notice::Info(format!("Saved {n} pages to {}", dir.display())),
-                    Err(e) => Notice::Error(format!("Couldn't save the pages: {e}")),
-                });
+                let outcome = match r {
+                    Ok((n, dir)) => Toast { folder: Some(dir), ..Toast::done(format!("Saved {n} pages"), "") },
+                    Err(e) => Toast::failed("Couldn't save the pages", e),
+                };
+                self.toasts.replace(toast, outcome);
             }
             _ => {}
         }

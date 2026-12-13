@@ -47,7 +47,7 @@ pub fn started_in_background() -> bool {
 }
 
 #[cfg(windows)]
-pub use win::{acknowledge_show, claim_instance, notify, set_start_on_boot, tray};
+pub use win::{acknowledge_show, animations_on, claim_instance, notify, set_start_on_boot, tray};
 
 #[cfg(not(windows))]
 mod other {
@@ -55,6 +55,9 @@ mod other {
         true
     }
     pub fn acknowledge_show() {}
+    pub fn animations_on() -> bool {
+        true
+    }
     pub fn tray() -> Option<()> {
         None
     }
@@ -245,6 +248,14 @@ mod win {
         let extra = kept.len().saturating_sub(30);
         kept.drain(..extra);
         Ok(())
+    }
+
+    /// Windows' "Animation effects" setting.
+    pub fn animations_on() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+        let mut on: i32 = 1;
+        let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut on).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+        read.is_err() || on != 0
     }
 
     /// Shows a toast for each (title, body, target), off the UI thread.
