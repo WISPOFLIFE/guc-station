@@ -3,6 +3,8 @@ name = "guc-station"
 version = "0.5.1"
 description = "A native desktop client for the GUC student portal, CMS and mail"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/WISPOFLIFE/guc-station"
 default-run = "guc-station"
 
 [[bin]]

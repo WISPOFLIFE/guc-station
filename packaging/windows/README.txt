@@ -37,9 +37,20 @@ YOUR DATA
 - After you first sign in, the app asks where to put its GUC Station downloads
   folder (Downloads\GUC Station by default). You can change it in Settings.
 
+TO REMOVE IT
+1. In Settings, turn off "Start with Windows" and press "Sign out", which
+   removes your saved password.
+2. Right-click the icon by the clock and choose "Quit".
+3. Delete this folder, and the folder %LOCALAPPDATA%\GUC Station.
+Your downloaded files stay until you delete them yourself.
+
 The app is built around how GUC's pages work today, so a change on GUC's side
 can break a screen. Check your institution's rules on third-party apps before
 using it with your account.
+
+LICENSE
+GUC Station is open source, under the MIT License: see LICENSE.txt
+Source code and privacy policy: https://github.com/WISPOFLIFE/guc-station
 
 CREDITS
 IBM Plex Sans font: see LICENSE-IBM-Plex.txt
