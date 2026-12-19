@@ -849,6 +849,9 @@ mod tests {
         println!("cms weeks: {} items: {}", w.len(), w.iter().map(|w| w.items.len()).sum::<usize>());
         for wk in w.iter().take(2) { for i in &wk.items { println!("  [{}] {} ({})", wk.week, i.title, i.kind); } }
         assert!(!w.is_empty());
+        let said = crate::announcement::read(&load("cms_course", "https://cms.guc.edu.eg/apps/student/CourseViewStn.aspx?id=313&sid=70"));
+        println!("cms announcement: {} blocks", said.len());
+        for b in said.iter().take(6) { println!("  {b:?}"); }
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
         for y in ["2024-2025", "2025-2026", "2026-2027", "2027-2028"] {
             let Ok(html) = std::fs::read_to_string(fixtures.join(format!("transcript_{y}.html"))) else { continue };

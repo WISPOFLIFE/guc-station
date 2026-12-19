@@ -9,6 +9,10 @@ pub const FAMILY: &str = "IBM Plex Sans";
 pub const REGULAR: Font = Font::with_name(FAMILY);
 pub const MEDIUM: Font = Font { weight: font::Weight::Medium, ..REGULAR };
 pub const SEMIBOLD: Font = Font { weight: font::Weight::Semibold, ..REGULAR };
+// For announcements, in fonts that come with Windows: the app's own has no italics here.
+pub const ITALIC: Font = Font { style: font::Style::Italic, ..Font::with_name("Segoe UI") };
+pub const ITALIC_BOLD: Font = Font { weight: font::Weight::Bold, ..ITALIC };
+pub const CODE: Font = Font::with_name("Consolas");
 
 /// Corner radius of buttons, inputs and menu items.
 pub const CONTROL: f32 = 6.0;
@@ -22,6 +26,9 @@ const SAGE: u32 = 0xADC178;
 const TAN: u32 = 0xA98467;
 const ESPRESSO: u32 = 0x45362D;
 
+/// The page in Cherry Blossom Dark.
+const CHARCOAL: u32 = 0x2A2528;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AppTheme {
     #[default]
@@ -29,6 +36,7 @@ pub enum AppTheme {
     Dark,
     Light,
     CherryBlossom,
+    CherryBlossomDark,
     XboxGreen,
     MatteBlack,
     Midnight,
@@ -37,11 +45,12 @@ pub enum AppTheme {
 }
 
 impl AppTheme {
-    pub const ALL: [AppTheme; 9] = [
+    pub const ALL: [AppTheme; 10] = [
         AppTheme::Sage,
         AppTheme::Dark,
         AppTheme::Light,
         AppTheme::CherryBlossom,
+        AppTheme::CherryBlossomDark,
         AppTheme::XboxGreen,
         AppTheme::MatteBlack,
         AppTheme::Midnight,
@@ -55,6 +64,7 @@ impl AppTheme {
             AppTheme::Dark => "Dark",
             AppTheme::Light => "Light",
             AppTheme::CherryBlossom => "Cherry Blossom",
+            AppTheme::CherryBlossomDark => "Cherry Blossom Dark",
             AppTheme::XboxGreen => "Xbox Green",
             AppTheme::MatteBlack => "Matte Black",
             AppTheme::Midnight => "Midnight",
@@ -70,6 +80,7 @@ impl AppTheme {
             AppTheme::Dark => (0x131517, 0xE6E8EB, 0x35BBA9),
             AppTheme::Light => (0xF5F4F0, 0x1C1E21, 0x0A675C),
             AppTheme::CherryBlossom => (0xFBEEF3, 0x3A1F2B, 0xA52660),
+            AppTheme::CherryBlossomDark => (CHARCOAL, 0xFBEFF3, 0xF7A8C4),
             AppTheme::XboxGreen => (0x0D130D, 0xE7F0E5, 0x5DC21E),
             AppTheme::MatteBlack => (0x0B0B0C, 0xECECEC, 0xD4D4D4),
             AppTheme::Midnight => (0x0E1626, 0xE3E9F5, 0x7DB0FF),
@@ -124,6 +135,9 @@ pub fn tokens(theme: &Theme) -> Tokens {
     if p.background == hex(CREAM) {
         return sage();
     }
+    if p.background == hex(CHARCOAL) {
+        return blossom_dark(p);
+    }
     let dark = luminance(p.background) < 0.5;
     let toward_text = |amount: f32| mix(p.background, p.text, amount);
     Tokens {
@@ -170,6 +184,30 @@ fn sage() -> Tokens {
         danger: hex(0xA3392A),
         dark: false,
         sage: true,
+    }
+}
+
+/// Warm charcoal, with blossom pink for whatever is selected. Derived the usual
+/// way, the sidebar would be close to black; here it's a step up from the page.
+fn blossom_dark(p: Palette) -> Tokens {
+    Tokens {
+        bg: p.background,
+        surface: hex(0x342E32),
+        surface_hover: hex(0x413A3E),
+        raised: hex(0x4B4348),
+        rail: hex(0x3D2F36),
+        rail_text: p.text,
+        rail_muted: hex(0xD6C0CA),
+        field: p.background,
+        border: hex(0x51484D),
+        text: p.text,
+        muted: hex(0xCDBCC4),
+        accent: p.primary,
+        link: p.primary,
+        on_accent: hex(0x3A1226),
+        danger: p.danger,
+        dark: true,
+        sage: false,
     }
 }
 

@@ -3,6 +3,7 @@
 
 use crate::icons;
 use crate::motion::{self, button};
+use crate::notice;
 use crate::skeleton;
 use crate::theme::{self, Mood, SlotState, tokens};
 use crate::views::{
@@ -688,8 +689,10 @@ fn cms_course<'a>(ws: &'a Workspace, title: &'a str, load: &'a Load<guc::page::P
     let header = page_header(title.to_string(), None, actions);
     let body = loaded(load, motion::PAGE, || skeleton::lists(4, ws.columns(480.0), 3), Message::Refresh, |_| {
         let weeks = &ws.cms.weeks;
+        let mut col = Column::new().spacing(18).push_maybe(notice::card(ws));
         if weeks.is_empty() {
-            return panel(muted("Nothing has been posted to this course yet.").size(14));
+            let nothing = if ws.cms.announcement.is_empty() { "Nothing has been posted to this course yet." } else { "No files have been posted to this course yet." };
+            return col.push(panel(muted(nothing).size(14))).into();
         }
         let mut kinds: Vec<&str> = weeks.iter().flat_map(|w| w.items.iter().map(|i| i.kind.as_str())).filter(|k| !k.is_empty()).collect();
         kinds.sort();
@@ -708,7 +711,7 @@ fn cms_course<'a>(ws: &'a Workspace, title: &'a str, load: &'a Load<guc::page::P
         }
         let search = text_input("Search files", &ws.cms.filter).on_input(Message::CmsFilter).padding([9, 13]).size(14).style(theme::input).width(260);
 
-        let mut col = Column::new().spacing(18).push(row![motion::slide(chips, picked), horizontal_space(), search].align_y(Alignment::Center));
+        col = col.push(row![motion::slide(chips, picked), horizontal_space(), search].align_y(Alignment::Center));
         let shown: Vec<_> = weeks.iter().filter_map(|w| cms_week(ws, w)).collect();
         let files = if shown.is_empty() { panel(muted("No files match.").size(14)) } else { card_rows(shown, ws.columns(480.0)) };
         col = col.push(motion::reveal(motion::key(&ws.cms.kind), motion::PAGE, files));

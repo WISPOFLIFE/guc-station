@@ -4,6 +4,7 @@ mod desktop;
 mod equal_row;
 mod icons;
 mod motion;
+mod notice;
 #[cfg(windows)]
 mod pdf;
 /// Elsewhere the viewer explains itself and the file can still be downloaded.
@@ -30,6 +31,7 @@ mod update;
 mod views;
 
 use guc::academic::{self, CourseAttendance, CourseGrades, Evaluation};
+use guc::announcement;
 use guc::client::{Credentials, GucClient};
 use guc::mail::{self, Folder};
 use guc::page::{self, Choice, Page, Target};
@@ -155,6 +157,11 @@ pub struct CmsState {
     pub courses: Vec<academic::CmsCourse>,
     pub course: Option<(String, Load<Page>)>,
     pub weeks: Vec<academic::CmsWeek>,
+    /// What staff wrote at the top of the course page, and its images.
+    pub announcement: Vec<announcement::Block>,
+    pub images: HashMap<Url, Load<ShownImage>>,
+    /// Whether a long announcement is shown whole.
+    pub announcement_open: bool,
     pub filter: String,
     /// Content type filter, e.g. "Lecture slides"; None shows everything.
     pub kind: Option<String>,
@@ -285,11 +292,17 @@ fn prefixed(prefix: &str, also: &[&str], subject: &str) -> String {
 
 pub const COMPOSE_TO: &str = "compose-to";
 
-/// A mail image, with its handle made once so the renderer can cache it.
+/// A mail or announcement image, with its handle made once so the renderer can cache it.
 pub struct ShownImage {
     pub handle: iced::widget::image::Handle,
     pub width: u32,
     pub height: u32,
+}
+
+impl From<mail::MailImage> for ShownImage {
+    fn from(i: mail::MailImage) -> Self {
+        ShownImage { handle: iced::widget::image::Handle::from_bytes(i.bytes), width: i.width, height: i.height }
+    }
 }
 
 impl ShownImage {
@@ -384,6 +397,8 @@ pub struct Workspace {
     pub next_pdf_id: u64,
     /// Where downloads are saved; the app keeps it in step with Settings.
     pub downloads: PathBuf,
+    /// The theme in use, for colouring parts of a text; also kept in step.
+    pub theme: theme::AppTheme,
     pub client: Client,
     pub screen: Screen,
     pub sections: HashMap<Section, Url>,
@@ -542,6 +557,9 @@ pub enum Message {
     SaveAttachment(mail::Attachment),
     AttachmentSaved(u64, Result<PathBuf, String>),
     MailBody(text_editor::Action),
+    AnnouncementImage(Url, Option<mail::MailImage>),
+    AnnouncementLink(Url),
+    ToggleAnnouncement,
     ComposeStart(mail::Compose),
     ComposeResume,
     ComposeTo(String),
@@ -708,6 +726,9 @@ impl App {
             Message::ThemePicked(choice) => {
                 self.settings.theme = choice;
                 self.settings.save();
+                if let Session::SignedIn(ws) = &mut self.session {
+                    ws.theme = choice;
+                }
                 return Task::none();
             }
             Message::HideWindow(id) => return window::change_mode(id, window::Mode::Hidden),
@@ -902,7 +923,7 @@ impl App {
                     if form.remember {
                         let _ = creds::save(&form.login, &form.password);
                     }
-                    let mut ws = Workspace::new(client, &home, self.size, self.settings.downloads());
+                    let mut ws = Workspace::new(client, &home, self.size, self.settings.downloads(), self.settings.theme);
                     let task = ws.open(Screen::Home);
                     // The first check right away, so mail that came while the PC was off is announced.
                     let check = if self.settings.notifications {
@@ -934,17 +955,18 @@ impl App {
 }
 
 impl Workspace {
-    fn new(client: Client, home: &Page, size: Size, downloads: PathBuf) -> Self {
+    fn new(client: Client, home: &Page, size: Size, downloads: PathBuf, theme: theme::AppTheme) -> Self {
         Workspace {
             pdf: None,
             next_pdf_id: 0,
             downloads,
+            theme,
             client,
             screen: Screen::Home,
             sections: portal::discover(Some(home)),
             pages: HashMap::new(),
             history: HashMap::new(),
-            cms: CmsState { home: Load::Idle, courses: Vec::new(), course: None, weeks: Vec::new(), filter: String::new(), kind: None },
+            cms: CmsState { home: Load::Idle, courses: Vec::new(), course: None, weeks: Vec::new(), announcement: Vec::new(), images: HashMap::new(), announcement_open: false, filter: String::new(), kind: None },
             mail: MailState { folder: Folder::Inbox, offset: 0, list: Load::Idle, open_id: None, open: Load::Idle, body: text_editor::Content::new(), images: Load::Idle, images_failed: 0, query: String::new(), active_query: String::new(), draft: None, composing: false },
             gpa: tools::GpaCalc::default(),
             calc: tools::GradeCalc::default(),
@@ -963,6 +985,22 @@ impl Workspace {
             saving_pages: false,
             size,
         }
+    }
+
+    /// Starts a message to a "mailto:" address, unless there's a draft it would replace.
+    fn write_to(&mut self, mailto: &Url) -> Task<Message> {
+        let go = self.open(Screen::Mail);
+        if self.mail.draft.as_ref().is_some_and(Draft::has_content) {
+            return Task::batch([go, self.update(Message::ComposeStart(mail::Compose::New))]);
+        }
+        let mut draft = Draft::new(mail::Compose::New, None, self.client.0.username());
+        draft.to = percent_encoding::percent_decode_str(mailto.path()).decode_utf8_lossy().into_owned();
+        if let Some((_, subject)) = mailto.query_pairs().find(|(name, _)| name.eq_ignore_ascii_case("subject")) {
+            draft.subject = subject.into_owned();
+        }
+        self.mail.draft = Some(draft);
+        self.mail.composing = true;
+        go
     }
 
     /// Width available to a page's content.
@@ -1376,6 +1414,9 @@ impl Workspace {
                 self.cms.filter.clear();
                 self.cms.kind = None;
                 self.cms.weeks.clear();
+                self.cms.announcement.clear();
+                self.cms.images.clear();
+                self.cms.announcement_open = false;
                 let client = self.client.clone();
                 return Task::perform(
                     async move { page::fetch(&client.0, url.as_str()).await.map_err(|e| e.to_string()) },
@@ -1383,12 +1424,44 @@ impl Workspace {
                 );
             }
             Message::CourseLoaded(r) => {
+                let mut task = Task::none();
                 if let Ok(p) = &r {
                     self.cms.weeks = academic::cms_weeks(p);
+                    self.cms.announcement = announcement::read(p);
+                    let images: Vec<Url> = announcement::images(&self.cms.announcement).into_iter().filter(announcement::can_load).collect();
+                    self.cms.images = images.iter().map(|url| (url.clone(), Load::Loading)).collect();
+                    task = Task::batch(images.into_iter().map(|url| {
+                        let client = self.client.clone();
+                        Task::perform(async move { (announcement::image(&client.0, &url).await, url) }, |(image, url)| Message::AnnouncementImage(url, image))
+                    }));
                 }
                 if let Some((_, load)) = &mut self.cms.course {
                     *load = r.into();
                 }
+                return task;
+            }
+            Message::AnnouncementImage(url, image) => {
+                // Gone if another course was opened meanwhile.
+                if let Some(load) = self.cms.images.get_mut(&url) {
+                    *load = image.map(ShownImage::from).ok_or_else(String::new).into();
+                }
+            }
+            Message::ToggleAnnouncement => self.cms.announcement_open = !self.cms.announcement_open,
+            Message::AnnouncementLink(url) => {
+                if url.scheme() == "mailto" {
+                    return self.write_to(&url);
+                }
+                // Files on the CMS need your sign-in, which the browser may not have.
+                if guc::client::check_host(&url).is_err() || !tools::is_file_link(&url) {
+                    let _ = opener::open_browser(url.as_str());
+                    return Task::none();
+                }
+                let title = tools::file_name(&url);
+                if tools::is_pdf_name(url.path()) {
+                    let folder = self.cms.course.as_ref().map(|(t, _)| t.clone()).unwrap_or_else(|| "Files".into());
+                    return self.update(Message::ViewPdf(PdfSource::Cms { url, title, folder }));
+                }
+                return self.update(Message::OpenLink(url, title));
             }
             Message::CloseCourse => self.cms.course = None,
             Message::CmsFilter(f) => self.cms.filter = f,
@@ -1579,11 +1652,7 @@ impl Workspace {
                     self.mail.images = Load::Ready(
                         shown
                             .into_iter()
-                            .map(|i| ShownImage {
-                                handle: iced::widget::image::Handle::from_bytes(i.bytes),
-                                width: i.width,
-                                height: i.height,
-                            })
+                            .map(ShownImage::from)
                             .collect(),
                     );
                 }

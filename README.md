@@ -6,7 +6,7 @@ A native Windows app for students of the German University in Cairo, written in 
 It's unofficial: not made or endorsed by the GUC.
 
 - **Home:** today's classes, your next exam, portal notifications and your latest mail
-- **Courses:** grades, attendance with warning levels, CMS files with a built-in PDF viewer, evaluations
+- **Courses:** grades, attendance with warning levels, CMS announcements and files with a built-in PDF viewer, evaluations
 - **Semester:** class schedule, exam seats, transcript and payments
 - **Mail:** read, search, reply, and send with attachments
 - **Calculators:** your GPA, and what you still need in a course
@@ -82,6 +82,7 @@ deleting them again; it never sends. In the app, Settings → Troubleshooting sa
 | `src/page.rs` | WebForms page parsing and postbacks |
 | `src/portal.rs` | Section discovery, GPA and letter grades |
 | `src/academic.rs` | Schedule, exams, grades, attendance, transcript and CMS parsers |
+| `src/announcement.rs` | Reads the rich text announcement on a CMS course page; `src/notice.rs` draws it |
 | `src/mail.rs` | EWS reading, searching, attachments and sending |
 | `src/creds.rs` | Saved sign-in in Windows Credential Manager |
 | `src/main.rs`, `src/views.rs`, `src/screens.rs` | App state and screens |

@@ -1374,7 +1374,7 @@ fn grade_calc(ws: &Workspace) -> El<'_> {
 // ---------------------------------------------------------------- settings
 
 fn settings<'a>(app: &'a App, ws: &'a Workspace) -> El<'a> {
-    let per_line = if ws.content_width() >= 1180.0 { AppTheme::ALL.len() } else { 5 };
+    let per_line = 5;
     let mut picker = Column::new().spacing(8);
     let mut cards = AppTheme::ALL.into_iter().map(|choice| theme_choice(choice, app.settings.theme == choice));
     loop {

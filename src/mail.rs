@@ -497,7 +497,7 @@ fn attachments_of(message: roxmltree::Node) -> Vec<Attachment> {
 }
 
 /// Reads only the image header, so a bad file is caught before display.
-fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
     image::io::Reader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
 }
 
