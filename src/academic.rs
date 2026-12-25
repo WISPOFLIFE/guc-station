@@ -6,6 +6,7 @@
 use crate::client::{GucClient, Result};
 use crate::page::{self, Page, Table, clean};
 use scraper::{ElementRef, Html, Selector};
+use std::collections::HashMap;
 use url::Url;
 
 // ---------------------------------------------------------------- schedule
@@ -241,6 +242,56 @@ pub async fn all_grades(client: &GucClient, url: &str) -> Result<Vec<CourseGrade
     Ok(out)
 }
 
+/// A published grade the way the Grades page shows it: a quiz with all of its
+/// questions, or a course's midterm.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mark {
+    pub course: String,
+    /// "Quiz 1", "Midterm"
+    pub name: String,
+    /// How many of its questions are marked.
+    pub parts: usize,
+    /// The points so far, without what they're out of.
+    pub score: String,
+    /// "8 / 10" or "82.5%"
+    pub shown: String,
+}
+
+/// Everything that's been marked. Items without a score yet are left out.
+pub fn marks(grades: &[CourseGrades]) -> Vec<Mark> {
+    let mut out = Vec::new();
+    for c in grades {
+        if let Some(m) = c.midterm.as_deref().map(|m| m.trim().trim_end_matches('%').trim()).filter(|m| m.contains(|c: char| c.is_ascii_digit())) {
+            let score = m.parse().map(short_number).unwrap_or_else(|_| m.to_string());
+            out.push(Mark { course: c.course.clone(), name: "Midterm".into(), parts: 1, shown: format!("{score}%"), score });
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for q in &c.quizzes {
+            if !names.contains(&q.name.as_str()) {
+                names.push(&q.name);
+            }
+        }
+        for name in names {
+            let questions = || c.quizzes.iter().filter(|q| q.name == name);
+            let parts = questions().filter(|q| q.score.is_some()).count();
+            if parts == 0 {
+                continue;
+            }
+            let score = short_number(questions().filter_map(|q| q.score).sum());
+            let max: f32 = questions().filter_map(|q| q.max).sum();
+            let shown = if max > 0.0 { format!("{score} / {}", short_number(max)) } else { score.clone() };
+            out.push(Mark { course: c.course.clone(), name: name.to_string(), parts, score, shown });
+        }
+    }
+    out
+}
+
+/// At most two decimals, and none that aren't needed.
+pub fn short_number(v: f32) -> String {
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// True when two course labels refer to the same course code.
 fn course_matches(a: &str, b: &str) -> bool {
     let code = |s: &str| -> String { s.split_whitespace().find(|w| w.chars().any(|c| c.is_ascii_digit()) && w.len() >= 6).unwrap_or("").to_string() };
@@ -296,12 +347,12 @@ impl CourseAttendance {
     /// Ties go to the larger number; 1 until anything is recorded.
     pub fn weekly_sessions(&self) -> usize {
         use chrono::Datelike;
-        let mut per_week = std::collections::HashMap::new();
+        let mut per_week = HashMap::new();
         for d in self.counted().filter_map(|s| s.date) {
             let w = d.iso_week();
             *per_week.entry((w.year(), w.week())).or_insert(0usize) += 1;
         }
-        let mut how_often = std::collections::HashMap::new();
+        let mut how_often = HashMap::new();
         for n in per_week.into_values() {
             *how_often.entry(n).or_insert(0usize) += 1;
         }
@@ -395,13 +446,49 @@ pub struct CmsCourse {
     /// "CSEN701"
     pub code: String,
     pub name: String,
+    /// "Winter 2026"
     pub season: String,
+    /// The CMS's number for the season. Newer seasons have higher ones.
+    pub season_id: u32,
     pub url: Url,
 }
 
+/// This season's courses, from the CMS home page.
 pub fn cms_courses(p: &Page) -> Vec<CmsCourse> {
-    let Some((t, h)) = find_table(p, &["seasonid"]) else { return Vec::new() };
-    let col = |name: &str| h.iter().position(|c| c == name);
+    find_table(p, &["seasonid"]).map(|(t, _)| courses_in(t, &HashMap::new())).unwrap_or_default()
+}
+
+/// Every course you've taken, newest season first, from the CMS's "All
+/// Courses" page. It has a table for each season under a line like
+/// "Season : 70 , Title: Winter 2026".
+pub fn cms_all_courses(p: &Page) -> Vec<CmsCourse> {
+    let doc = Html::parse_document(&p.html);
+    let mut seasons = HashMap::new();
+    // Outer elements start with the same words; the inner ones come later and win.
+    for (id, title) in doc.select(&sel("div, span, b, h1, h2, h3, h4, h5, h6")).filter_map(|e| season_heading(&clean(&e))) {
+        seasons.insert(id, title);
+    }
+    let mut out: Vec<CmsCourse> = Vec::new();
+    for course in p.tables.iter().flat_map(|t| courses_in(t, &seasons)) {
+        if !out.iter().any(|c| c.url == course.url) {
+            out.push(course);
+        }
+    }
+    out.sort_by_key(|c| std::cmp::Reverse(c.season_id));
+    out
+}
+
+/// "Season : 70 , Title: Winter 2026" -> (70, "Winter 2026")
+fn season_heading(s: &str) -> Option<(u32, String)> {
+    let (id, title) = s.strip_prefix("Season")?.split_once("Title")?;
+    let id = id.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+    Some((id, title.trim_start_matches([':', ' ']).trim().to_string()))
+}
+
+/// The courses in a table with "ID" and "SeasonId" columns.
+fn courses_in(t: &Table, seasons: &HashMap<u32, String>) -> Vec<CmsCourse> {
+    let header: Vec<String> = t.rows.first().map(|r| r.iter().map(|c| c.to_lowercase()).collect()).unwrap_or_default();
+    let col = |name: &str| header.iter().position(|c| c == name);
     let (Some(id), Some(sid)) = (col("id"), col("seasonid")) else { return Vec::new() };
     let season = col("season");
     // The name column has no header text; it's the one with "(|CODE|)".
@@ -413,18 +500,16 @@ pub fn cms_courses(p: &Page) -> Vec<CmsCourse> {
             // Drop the trailing "(313)" id.
             let name = name.trim();
             let name = name.rsplit_once(" (").map(|(n, _)| n).unwrap_or(name).trim();
-            let url = Url::parse(&format!(
-                "https://cms.guc.edu.eg/apps/student/CourseViewStn.aspx?id={}&sid={}",
-                r.get(id)?,
-                r.get(sid)?
-            ))
-            .ok()?;
-            Some(CmsCourse {
-                code: code.trim().to_string(),
-                name: name.to_string(),
-                season: season.and_then(|s| r.get(s)).cloned().unwrap_or_default(),
-                url,
-            })
+            let id: u32 = r.get(id)?.trim().parse().ok()?;
+            let season_id: u32 = r.get(sid)?.trim().parse().ok()?;
+            let url = Url::parse(&format!("https://cms.guc.edu.eg/apps/student/CourseViewStn.aspx?id={id}&sid={season_id}")).ok()?;
+            let season = season
+                .and_then(|s| r.get(s))
+                .filter(|s| !s.is_empty())
+                .or_else(|| seasons.get(&season_id))
+                .cloned()
+                .unwrap_or_else(|| format!("Season {season_id}"));
+            Some(CmsCourse { code: code.trim().to_string(), name: name.to_string(), season, season_id, url })
         })
         .collect()
 }
@@ -809,6 +894,35 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].code.as_str(), c[0].name.as_str()), ("CSEN701", "Embedded System Architecture"));
         assert_eq!(c[0].url.as_str(), "https://cms.guc.edu.eg/apps/student/CourseViewStn.aspx?id=313&sid=70");
+
+        // "All Courses" has a table a season, which leaves the season's name to its heading.
+        let season = |id: u32, title: &str, rows: &str| {
+            format!(
+                r#"<div class="col-md-12 col-lg-12 col-sm-12"><div class="card"><div class="menu-header-title">Season : {id} , Title: {title}</div>
+                <table id="r1_GridView1_{id}"><tr><th></th><th>Name</th><th>Active</th><th>ID</th><th>SeasonId</th></tr>{rows}</table></div></div>"#
+            )
+        };
+        let row = |code: &str, name: &str, id: u32, sid: u32| {
+            format!(r#"<tr><td><input type="submit" name="go" value="View Course" /></td><td>(|{code}|) {name} ({id})</td><td>InActive</td><td>{id}</td><td>{sid}</td></tr>"#)
+        };
+        let all = format!(
+            "<div>{}{}{}</div>",
+            season(66, "Spring 2025", &row("MATH203", "Mathematics I (Engineering)", 21, 66)),
+            season(70, "Winter 2026", &row("CSEN701", "Embedded System Architecture", 313, 70)),
+            season(68, "Winter 2025", &(row("CSEN501", "Databases I", 40, 68) + &row("CSEN502", "Theory of Computation", 41, 68))),
+        );
+        let all = cms_all_courses(&page(&all, "https://cms.guc.edu.eg/apps/student/ViewAllCourseStn.aspx"));
+        let listed: Vec<_> = all.iter().map(|c| (c.season.as_str(), c.code.as_str(), c.name.as_str())).collect();
+        assert_eq!(
+            listed,
+            [
+                ("Winter 2026", "CSEN701", "Embedded System Architecture"),
+                ("Winter 2025", "CSEN501", "Databases I"),
+                ("Winter 2025", "CSEN502", "Theory of Computation"),
+                ("Spring 2025", "MATH203", "Mathematics I (Engineering)"),
+            ]
+        );
+        assert_eq!(all[0].url, c[0].url, "the same course on both pages");
 
         let course = r#"<div class="card mb-5 weeksdata"><div class="card-header"><h2 class="text-big">Week: 2026-9-5</h2></div>
           <div class="card mb-4"><div class="card-body"><div id="content271723"><strong>1 - CSEN701_Lecture00_Course Policy</strong> (Lecture slides)</div>

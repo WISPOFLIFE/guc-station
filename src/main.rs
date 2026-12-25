@@ -49,6 +49,14 @@ use url::Url;
 pub const MAIL_PAGE_SIZE: u32 = 40;
 /// How often the app checks for new mail and portal notifications.
 const POLL_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// How often grades are fetched again, in seconds. It takes a request per course.
+const GRADES_EVERY: u64 = 60 * 60;
+/// Sooner when the last try failed, e.g. because the PC had just woken up.
+const GRADES_RETRY: u64 = 10 * 60;
+/// The first time waits a little, out of the way of signing in.
+const GRADES_FIRST: u64 = 30;
+/// How often to see whether that's due. Going by the clock keeps it right when the PC sleeps.
+const GRADES_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 /// How often to see whether a day has passed since the last update check.
 const UPDATE_TICK: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// The first automatic update check waits a little after start, out of the way of signing in.
@@ -155,6 +163,8 @@ pub struct LoginForm {
 pub struct CmsState {
     pub home: Load<Page>,
     pub courses: Vec<academic::CmsCourse>,
+    /// Every season's courses, this one's included.
+    pub all: Load<Vec<academic::CmsCourse>>,
     pub course: Option<(String, Load<Page>)>,
     pub weeks: Vec<academic::CmsWeek>,
     /// What staff wrote at the top of the course page, and its images.
@@ -165,6 +175,21 @@ pub struct CmsState {
     pub filter: String,
     /// Content type filter, e.g. "Lecture slides"; None shows everything.
     pub kind: Option<String>,
+}
+
+impl CmsState {
+    /// The courses that aren't on the home page any more, by season.
+    pub fn previous(&self) -> Vec<(&str, Vec<&academic::CmsCourse>)> {
+        let mut seasons: Vec<(&str, Vec<&academic::CmsCourse>)> = Vec::new();
+        let all = self.all.ready().into_iter().flatten();
+        for c in all.filter(|c| !self.courses.iter().any(|now| now.url == c.url)) {
+            match seasons.last_mut() {
+                Some((season, courses)) if *season == c.season => courses.push(c),
+                _ => seasons.push((&c.season, vec![c])),
+            }
+        }
+        seasons
+    }
 }
 
 pub struct MailState {
@@ -415,6 +440,11 @@ pub struct Workspace {
     pub exams: Option<Vec<academic::Exam>>,
     /// Every course's grades / attendance, gathered by picking each course in turn.
     pub grades: Load<Vec<CourseGrades>>,
+    /// When `grades` was fetched, and when to do it again (Unix seconds).
+    pub grades_at: Option<chrono::DateTime<chrono::Local>>,
+    pub grades_due: u64,
+    /// Being fetched, on the Grades page or in the background.
+    pub grades_fetching: bool,
     pub attendance: Load<Vec<CourseAttendance>>,
     /// (courses, staff) evaluation status.
     pub evaluations: Load<(Vec<Evaluation>, Vec<Evaluation>)>,
@@ -521,12 +551,16 @@ pub enum Message {
     OpenFolder(PathBuf),
 
     CmsLoaded(Result<Page, String>),
+    AllCoursesLoaded(Result<Vec<academic::CmsCourse>, String>),
     OpenCourse(String, Url),
     CourseLoaded(Result<Page, String>),
     CloseCourse,
     CmsFilter(String),
     CmsKind(Option<String>),
-    GradesLoaded(Result<Vec<CourseGrades>, String>),
+    /// Whose grades, in case someone else has signed in since.
+    GradesLoaded(String, Result<Vec<CourseGrades>, String>),
+    /// Time to see whether grades are due to be fetched again.
+    CheckGrades,
     TranscriptYear(String),
     TranscriptLoaded(String, Result<Page, String>),
     AttendanceLoaded(Result<Vec<CourseAttendance>, String>),
@@ -679,6 +713,15 @@ impl App {
         }
     }
 
+    /// Tells you about grades that weren't there last time.
+    fn announce_grades(&mut self, grades: &[CourseGrades], username: &str) {
+        let news = self.seen.note_grades(username, grades);
+        self.seen.save();
+        if self.settings.notifications {
+            desktop::notify(grade_toasts(news));
+        }
+    }
+
     fn theme(&self) -> Theme {
         self.settings.theme.build()
     }
@@ -699,6 +742,9 @@ impl App {
         }
         if self.settings.notifications && matches!(self.session, Session::SignedIn(_)) {
             subs.push(iced::time::every(POLL_EVERY).map(|_| Message::Poll));
+        }
+        if matches!(self.session, Session::SignedIn(_)) {
+            subs.push(iced::time::every(GRADES_TICK).map(|_| Message::CheckGrades));
         }
         if self.settings.auto_update_check {
             subs.push(iced::time::every(UPDATE_TICK).map(|_| Message::AutoCheckUpdates));
@@ -755,6 +801,8 @@ impl App {
                         let go = ws.open(Screen::Section(Section::Notifications));
                         Task::batch([go, ws.load_section(Section::Notifications, true)])
                     }
+                    // Already fetched: that's where the notification came from.
+                    desktop::Target::Grades => ws.open(Screen::Section(Section::Grades)),
                     desktop::Target::Mail(id) => {
                         let go = ws.open(Screen::Mail);
                         let mut tasks = vec![go, ws.load_mail(true)];
@@ -906,6 +954,11 @@ impl App {
                 let _ = if url.starts_with("http") { opener::open_browser(url) } else { opener::open(url) };
                 return Task::none();
             }
+            Message::GradesLoaded(ref username, Ok(ref grades)) => {
+                if matches!(&self.session, Session::SignedIn(ws) if ws.client.0.username() == username) {
+                    self.announce_grades(grades, username);
+                }
+            }
             _ => {}
         }
 
@@ -966,7 +1019,7 @@ impl Workspace {
             sections: portal::discover(Some(home)),
             pages: HashMap::new(),
             history: HashMap::new(),
-            cms: CmsState { home: Load::Idle, courses: Vec::new(), course: None, weeks: Vec::new(), announcement: Vec::new(), images: HashMap::new(), announcement_open: false, filter: String::new(), kind: None },
+            cms: CmsState { home: Load::Idle, courses: Vec::new(), all: Load::Idle, course: None, weeks: Vec::new(), announcement: Vec::new(), images: HashMap::new(), announcement_open: false, filter: String::new(), kind: None },
             mail: MailState { folder: Folder::Inbox, offset: 0, list: Load::Idle, open_id: None, open: Load::Idle, body: text_editor::Content::new(), images: Load::Idle, images_failed: 0, query: String::new(), active_query: String::new(), draft: None, composing: false },
             gpa: tools::GpaCalc::default(),
             calc: tools::GradeCalc::default(),
@@ -974,6 +1027,9 @@ impl Workspace {
             schedule: None,
             exams: None,
             grades: Load::Idle,
+            grades_at: None,
+            grades_due: settings::unix_now() + GRADES_FIRST,
+            grades_fetching: false,
             attendance: Load::Idle,
             evaluations: Load::Idle,
             transcripts: HashMap::new(),
@@ -1019,6 +1075,7 @@ impl Workspace {
             || self.attendance.is_loading()
             || self.evaluations.is_loading()
             || self.cms.home.is_loading()
+            || self.cms.all.is_loading()
             || self.cms.course.as_ref().is_some_and(|(_, load)| load.is_loading())
             || self.mail.list.is_loading()
             || self.mail.open.is_loading()
@@ -1083,8 +1140,32 @@ impl Workspace {
             return Task::none();
         }
         self.grades = Load::Loading;
+        self.fetch_grades()
+    }
+
+    /// Doesn't touch what's on screen until the answer is here.
+    fn fetch_grades(&mut self) -> Task<Message> {
+        if self.grades_fetching {
+            return Task::none();
+        }
+        self.grades_fetching = true;
         let (client, url) = (self.client.clone(), self.sections[&Section::Grades].to_string());
-        Task::perform(async move { academic::all_grades(&client.0, &url).await.map_err(|e| e.to_string()) }, Message::GradesLoaded)
+        let username = client.0.username().to_string();
+        Task::perform(async move { academic::all_grades(&client.0, &url).await.map_err(|e| e.to_string()) }, move |r| Message::GradesLoaded(username.clone(), r))
+    }
+
+    fn grades_loaded(&mut self, r: Result<Vec<CourseGrades>, String>, now: u64) {
+        self.grades_fetching = false;
+        self.grades_due = now + if r.is_ok() { GRADES_EVERY } else { GRADES_RETRY };
+        // A background check that went wrong leaves the grades from before.
+        let kept = !self.grades.is_loading() && self.grades.ready().is_some_and(|old| !old.is_empty());
+        if kept && r.as_ref().map_or(true, Vec::is_empty) {
+            return;
+        }
+        if r.is_ok() {
+            self.grades_at = Some(chrono::Local::now());
+        }
+        self.grades = r.into();
     }
 
     fn load_attendance(&mut self, force: bool) -> Task<Message> {
@@ -1151,8 +1232,15 @@ impl Workspace {
             return Task::none();
         }
         self.cms.home = Load::Loading;
-        let client = self.client.clone();
-        Task::perform(async move { page::fetch(&client.0, portal::CMS_HOME).await.map_err(|e| e.to_string()) }, Message::CmsLoaded)
+        self.cms.all = Load::Loading;
+        let (home, all) = (self.client.clone(), self.client.clone());
+        Task::batch([
+            Task::perform(async move { page::fetch(&home.0, portal::CMS_HOME).await.map_err(|e| e.to_string()) }, Message::CmsLoaded),
+            Task::perform(
+                async move { page::fetch(&all.0, portal::CMS_ALL_COURSES).await.map(|p| academic::cms_all_courses(&p)).map_err(|e| e.to_string()) },
+                Message::AllCoursesLoaded,
+            ),
+        ])
     }
 
     /// Changes to the open draft. Nothing changes while it's being sent.
@@ -1338,7 +1426,16 @@ impl Workspace {
                     }
                 }
             }
-            Message::GradesLoaded(r) => self.grades = r.into(),
+            Message::GradesLoaded(username, r) => {
+                if username == self.client.0.username() {
+                    self.grades_loaded(r, settings::unix_now());
+                }
+            }
+            Message::CheckGrades => {
+                if grades_are_due(self.grades_due, settings::unix_now()) {
+                    return self.fetch_grades();
+                }
+            }
             Message::AttendanceLoaded(r) => self.attendance = r.into(),
             Message::EvaluationsLoaded(r) => self.evaluations = r.into(),
             Message::CmsKind(k) => self.cms.kind = k,
@@ -1409,6 +1506,7 @@ impl Workspace {
                 }
                 self.cms.home = r.into();
             }
+            Message::AllCoursesLoaded(r) => self.cms.all = r.into(),
             Message::OpenCourse(title, url) => {
                 self.cms.course = Some((title, Load::Loading));
                 self.cms.filter.clear();
@@ -1477,10 +1575,7 @@ impl Workspace {
             }
             Message::Downloaded(toast, r) => {
                 let outcome = match r {
-                    Ok(path) => {
-                        let _ = opener::open(&path);
-                        Toast::saved(&path)
-                    }
+                    Ok(path) => Toast::saved(&path),
                     Err(e) => Toast::failed("Download failed", e),
                 };
                 self.toasts.replace(toast, outcome);
@@ -1775,6 +1870,27 @@ async fn load_pdf(client: Client, source: PdfSource) -> Result<(Arc<pdf::Documen
     .map_err(|e| e.to_string())?
 }
 
+/// The time has come, or the clock was set back so far that it wouldn't for long.
+fn grades_are_due(due: u64, now: u64) -> bool {
+    now >= due || due - now > GRADES_EVERY
+}
+
+fn grade_toasts(news: Vec<settings::GradeNews>) -> Vec<(String, String, desktop::Target)> {
+    let toasts = news
+        .into_iter()
+        .map(|n| {
+            let (what, mark) = match n {
+                settings::GradeNews::New(m) => ("New grade", m),
+                settings::GradeNews::Changed(m) => ("Grade changed", m),
+            };
+            let (code, name) = screens::course_title(&mark.course);
+            let course = if name.is_empty() { code } else { name };
+            (format!("{what}: {}", mark.name), format!("{course}: {}", mark.shown), desktop::Target::Grades)
+        })
+        .collect();
+    summarise(toasts, |n| (format!("{n} new grades"), "Open GUC Station to see them.".into(), desktop::Target::Grades))
+}
+
 /// A few new items each get their own notification; more than that become one.
 fn summarise(
     items: Vec<(String, String, desktop::Target)>,
@@ -1805,6 +1921,92 @@ fn sign_in(login: String, password: String) -> Task<Message> {
         },
         Message::SignedIn,
     )
+}
+
+#[cfg(test)]
+mod cms_tests {
+    use super::*;
+
+    #[test]
+    fn previous_courses_leave_out_this_seasons() {
+        let course = |season: &str, season_id: u32, id: u32| academic::CmsCourse {
+            code: format!("CSEN{id}"),
+            name: format!("Course {id}"),
+            season: season.into(),
+            season_id,
+            url: Url::parse(&format!("https://cms.guc.edu.eg/apps/student/CourseViewStn.aspx?id={id}&sid={season_id}")).unwrap(),
+        };
+        let mut ws = grade_tests::workspace();
+        ws.cms.courses = vec![course("Winter 2026", 70, 1), course("Winter 2026", 70, 2)];
+        assert!(ws.cms.previous().is_empty(), "nothing until it's loaded");
+        let all = vec![course("Winter 2026", 70, 1), course("Winter 2026", 70, 2), course("Spring 2026", 69, 1), course("Spring 2026", 69, 4), course("Winter 2025", 68, 5)];
+        let _ = ws.update(Message::AllCoursesLoaded(Ok(all)));
+        let listed: Vec<_> = ws.cms.previous().into_iter().map(|(season, courses)| (season, courses.len())).collect();
+        assert_eq!(listed, [("Spring 2026", 2), ("Winter 2025", 1)], "a course taken again keeps its old season");
+    }
+}
+
+#[cfg(test)]
+mod grade_tests {
+    use super::*;
+
+    pub fn workspace() -> Workspace {
+        let client = Client(Arc::new(GucClient::new(Credentials::parse("sara.ali", "x")).unwrap()));
+        let home = Page::parse(Url::parse(portal::PORTAL_HOME).unwrap(), String::new());
+        Workspace::new(client, &home, Size::new(1200.0, 800.0), PathBuf::new(), theme::AppTheme::default())
+    }
+
+    fn course(score: f32) -> CourseGrades {
+        let quiz = academic::Quiz { name: "Quiz 1".into(), element: "Question1".into(), score: Some(score), max: Some(10.0), staff: String::new() };
+        CourseGrades { course: "MET 7th Semester - CSEN701 Embedded Systems".into(), quizzes: vec![quiz], midterm: None }
+    }
+
+    #[test]
+    fn grades_refresh_every_hour_without_disturbing_the_page() {
+        let mut ws = workspace();
+        let start = settings::unix_now();
+        assert!(!grades_are_due(ws.grades_due, start), "not while signing in");
+        assert!(grades_are_due(ws.grades_due, start + 60));
+
+        let _ = ws.fetch_grades();
+        assert!(ws.grades_fetching && !ws.is_busy(), "nothing on screen says it's loading");
+        ws.grades_loaded(Ok(vec![course(8.0)]), start);
+        assert!(!grades_are_due(ws.grades_due, start + GRADES_EVERY - 1) && grades_are_due(ws.grades_due, start + GRADES_EVERY));
+        assert!(grades_are_due(ws.grades_due, start - 5 * GRADES_EVERY), "clock set back");
+
+        // Failing in the background keeps what's there, and tries again sooner.
+        ws.grades_loaded(Err("offline".into()), start);
+        assert!(ws.grades.ready().is_some() && grades_are_due(ws.grades_due, start + GRADES_RETRY));
+        ws.grades_loaded(Ok(vec![]), start);
+        assert_eq!(ws.grades.ready().unwrap().len(), 1);
+        ws.grades_loaded(Ok(vec![course(9.0)]), start);
+        assert_eq!(ws.grades.ready().unwrap()[0].quizzes[0].score, Some(9.0));
+
+        // Asked for on the page, a failure shows.
+        let _ = ws.load_grades(true);
+        ws.grades_loaded(Err("offline".into()), start);
+        assert!(matches!(ws.grades, Load::Failed(_)));
+    }
+
+    #[test]
+    fn someone_elses_grades_are_ignored() {
+        let mut ws = workspace();
+        let _ = ws.update(Message::GradesLoaded("mona".into(), Ok(vec![course(8.0)])));
+        assert!(ws.grades.ready().is_none());
+        let _ = ws.update(Message::GradesLoaded("sara.ali".into(), Ok(vec![course(8.0)])));
+        assert!(ws.grades.ready().is_some() && ws.grades_at.is_some());
+    }
+
+    #[test]
+    fn grade_notifications_say_what_and_how_much() {
+        let mark = |i: usize| academic::marks(&[course(i as f32)]).remove(0);
+        let one = grade_toasts(vec![settings::GradeNews::New(mark(8))]);
+        assert_eq!((one[0].0.as_str(), one[0].1.as_str()), ("New grade: Quiz 1", "Embedded Systems: 8 / 10"));
+        assert_eq!(grade_toasts(vec![settings::GradeNews::Changed(mark(9))])[0].0, "Grade changed: Quiz 1");
+        let many = grade_toasts((0..5).map(|i| settings::GradeNews::New(mark(i))).collect());
+        assert_eq!((many.len(), many[0].0.as_str()), (1, "5 new grades"));
+        assert!(grade_toasts(vec![]).is_empty());
+    }
 }
 
 #[cfg(test)]

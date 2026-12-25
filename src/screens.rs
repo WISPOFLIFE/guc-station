@@ -13,7 +13,7 @@ use crate::views::{
 use crate::tools;
 use crate::{Load, Message, PdfSource, Screen, Workspace};
 use chrono::{Datelike, Local, NaiveDate, NaiveTime};
-use guc::academic::{AbsenceLevel, Class, CmsWeek, CourseAttendance, CourseGrades, Exam, Quiz, Schedule};
+use guc::academic::{AbsenceLevel, Class, CmsCourse, CmsWeek, CourseAttendance, CourseGrades, Exam, Quiz, Schedule, short_number as trim};
 use guc::portal::Section;
 use iced::widget::{Column, Row, Space, column, container, horizontal_rule, horizontal_space, row, text, text_input, tooltip};
 use iced::{Alignment, Element, Length, Theme};
@@ -412,7 +412,7 @@ fn exam_row(e: &Exam, today: NaiveDate, past: bool) -> El<'_> {
 
 /// "MET Digital Media Engineering 7th Semester - DMET703 Video and Audio Technology"
 /// -> ("DMET 703", "Video and Audio Technology")
-fn course_title(label: &str) -> (String, String) {
+pub fn course_title(label: &str) -> (String, String) {
     let tail = label.rsplit(" - ").next().unwrap_or(label).trim();
     let (code, name) = tail.split_once(' ').unwrap_or((tail, ""));
     let code = match code.find(|c: char| c.is_ascii_digit()) {
@@ -425,7 +425,12 @@ fn course_title(label: &str) -> (String, String) {
 pub fn grades(ws: &Workspace) -> El<'_> {
     let mut actions = portal_actions(ws, Section::Grades);
     actions.push(icon_button(icons::SLIDERS, "Grade calculator", Message::Navigate(Screen::GradeCalc)));
-    let header = page_header("Grades".into(), Some("Quiz, assignment and midterm marks published so far".into()), actions);
+    let checked = ws.grades_at.map(|at| {
+        let time = at.format(if at.date_naive() == Local::now().date_naive() { "%H:%M" } else { "%-d %B, %H:%M" });
+        format!(". Last checked {time}; checks again every hour.")
+    });
+    let subtitle = format!("Quiz, assignment and midterm marks published so far{}", checked.unwrap_or_default());
+    let header = page_header("Grades".into(), Some(subtitle), actions);
     let placeholder = || slow("Collecting grades from each of your courses…", skeleton::grades(ws.columns(420.0)));
     let body = loaded(&ws.grades, motion::PAGE, placeholder, Message::Refresh, |courses| {
         if courses.is_empty() {
@@ -486,11 +491,6 @@ fn course_grades(c: &CourseGrades) -> El<'_> {
         }
     }
     panel(col)
-}
-
-fn trim(v: f32) -> String {
-    let s = format!("{v:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 // ---------------------------------------------------------------- attendance
@@ -658,25 +658,50 @@ fn cms_courses(ws: &Workspace) -> El<'_> {
         if ws.cms.courses.is_empty() {
             return panel(muted("No courses were found on your CMS home page.").size(14));
         }
-        let cards = ws.cms.courses.iter().map(|c| {
-            button(
-                row![
-                    course_tile(&c.code),
-                    column![text(c.name.as_str()).size(15).font(theme::SEMIBOLD), muted(c.season.as_str()).size(13)].spacing(3).width(Length::Fill),
-                    icons::muted(icons::CHEVRON, 18.0),
-                ]
-                .spacing(14)
-                .align_y(Alignment::Center),
-            )
-            .padding([18, 18])
-            .width(Length::Fill)
-            .style(theme::card_button)
-            .on_press(Message::OpenCourse(c.name.clone(), c.url.clone()))
-            .into()
-        });
-        card_rows(cards.collect(), ws.columns(340.0))
+        card_rows(ws.cms.courses.iter().map(|c| cms_card(c, Some(&c.season))).collect(), ws.columns(340.0))
     });
-    column![header, body].spacing(20).into()
+    // Which courses are previous ones isn't known before this season's are.
+    let previous = (!ws.cms.home.is_loading()).then(|| previous_courses(ws));
+    column![header, body].push_maybe(previous).spacing(20).into()
+}
+
+fn cms_card<'a>(c: &'a CmsCourse, season: Option<&'a str>) -> El<'a> {
+    let title = column![text(c.name.as_str()).size(15).font(theme::SEMIBOLD)].push_maybe(season.map(|s| muted(s).size(13)));
+    button(
+        row![course_tile(&c.code), title.spacing(3).width(Length::Fill), icons::muted(icons::CHEVRON, 18.0)]
+            .spacing(14)
+            .align_y(Alignment::Center),
+    )
+    .padding([18, 18])
+    .width(Length::Fill)
+    .style(theme::card_button)
+    .on_press(Message::OpenCourse(c.name.clone(), c.url.clone()))
+    .into()
+}
+
+fn previous_courses(ws: &Workspace) -> El<'_> {
+    let columns = ws.columns(340.0);
+    let body = loaded(&ws.cms.all, motion::PAGE, || skeleton::cms_courses(columns), Message::Refresh, |all| {
+        // The page lists this season too, so nothing at all means it couldn't be read.
+        if all.is_empty() && !ws.cms.courses.is_empty() {
+            let open = Message::OpenInBrowser(guc::portal::CMS_ALL_COURSES.into());
+            return column![banner("The CMS's list of previous courses couldn't be read.".into()), row![secondary("Open it in your browser", open)]].spacing(10).into();
+        }
+        let seasons = ws.cms.previous();
+        if seasons.is_empty() {
+            return panel(muted("No courses from previous semesters.").size(14));
+        }
+        let seasons = seasons.into_iter().map(|(season, courses)| {
+            let mut cards: Vec<El<'_>> = courses.into_iter().map(|c| cms_card(c, None)).collect();
+            // Every season's cards are as wide, however few it has.
+            while cards.len() < columns {
+                cards.push(Space::new(0, 0).into());
+            }
+            column![muted(season).size(14).font(theme::MEDIUM), card_rows(cards, columns)].spacing(10).into()
+        });
+        Column::with_children(seasons).spacing(22).into()
+    });
+    column![subheading("Previous courses"), body].spacing(14).padding(iced::Padding { top: 14.0, ..Default::default() }).into()
 }
 
 fn cms_course<'a>(ws: &'a Workspace, title: &'a str, load: &'a Load<guc::page::Page>) -> El<'a> {

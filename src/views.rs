@@ -1412,7 +1412,7 @@ fn settings<'a>(app: &'a App, ws: &'a Workspace) -> El<'a> {
             subheading("In the background"),
             muted("Closing the window keeps GUC Station running in the notification area by the clock. Right-click its icon there to quit.").size(13),
             switch("Start with Windows", app.settings.start_on_boot, Message::StartOnBootToggled),
-            switch("Notify me about new mail and portal notifications", app.settings.notifications, Message::NotificationsToggled),
+            switch("Notify me about new mail, grades and portal notifications", app.settings.notifications, Message::NotificationsToggled),
         ].spacing(10);
     let privacy = column![
             subheading("Privacy"),

@@ -6,11 +6,11 @@ A native Windows app for students of the German University in Cairo, written in 
 It's unofficial: not made or endorsed by the GUC.
 
 - **Home:** today's classes, your next exam, portal notifications and your latest mail
-- **Courses:** grades, attendance with warning levels, CMS announcements and files with a built-in PDF viewer, evaluations
+- **Courses:** grades, attendance with warning levels, CMS announcements and files (previous semesters' too) with a built-in PDF viewer, evaluations
 - **Semester:** class schedule, exam seats, transcript and payments
 - **Mail:** read, search, reply, and send with attachments
 - **Calculators:** your GPA, and what you still need in a course
-- Windows notifications for new mail and portal notifications, while it waits by the clock
+- Windows notifications for new mail, grades and portal notifications, while it waits by the clock
 
 ## Download
 

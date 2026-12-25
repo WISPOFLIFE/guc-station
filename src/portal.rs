@@ -8,6 +8,8 @@ use url::Url;
 
 pub const PORTAL_HOME: &str = "https://apps.guc.edu.eg/student_ext/index.aspx";
 pub const CMS_HOME: &str = "https://cms.guc.edu.eg/apps/student/HomePageStn.aspx";
+/// Every season's courses; the home page only has this one's.
+pub const CMS_ALL_COURSES: &str = "https://cms.guc.edu.eg/apps/student/ViewAllCourseStn.aspx";
 pub const MAIL_WEB: &str = "https://mail.guc.edu.eg/owa/";
 pub const EWS: &str = "https://mail.guc.edu.eg/EWS/Exchange.asmx";
 

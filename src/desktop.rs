@@ -20,6 +20,7 @@ pub enum Wake {
 pub enum Target {
     Mail(String),
     Notifications,
+    Grades,
     /// A newer version of GUC Station is out.
     Update,
 }

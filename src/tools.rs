@@ -352,12 +352,13 @@ async fn mark_from_internet(path: &Path) {
 }
 
 /// Pages the app doesn't show yet but needs for the schedule and CMS screens.
-const EXTRA_PAGES: [(&str, &str); 5] = [
+const EXTRA_PAGES: [(&str, &str); 6] = [
     ("portal_home", guc::portal::PORTAL_HOME),
     ("registered_courses", "https://apps.guc.edu.eg/student_ext/Registration/CourseRegistrationView_001.aspx"),
     ("academic_schedule", "https://apps.guc.edu.eg/student_ext/Scheduling/SearchAcademicScheduled_001.aspx"),
     ("general_group_schedule", "https://apps.guc.edu.eg/student_ext/Scheduling/GeneralGroupSchedule.aspx"),
     ("previous_grades", "https://apps.guc.edu.eg/student_ext/Grade/CheckGradePerviousSemester_01.aspx"),
+    ("cms_all_courses", guc::portal::CMS_ALL_COURSES),
 ];
 
 /// Saves every page the app reads (plus a few it will) to the local pages
